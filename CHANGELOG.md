@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.12.0 (copies keep their wiring)
+
+0.12.0 makes copying a build with MineQTT devices well defined. A copied group of devices keeps the wires between its
+devices, on every Minecraft version from 1.21 to 26.3. On servers where another mod creates copies of a level at runtime
+through the DynamicDimensions library (an escape room played by several groups at once, for example), every copy keeps
+its Raw Links to itself, its devices are named after the copy, and nothing is left behind when the copy is deleted.
+Worlds and config files of 0.11.1 load unchanged, and there are no new config keys.
+
+### For players
+
+- **Wires travel with the blocks.** Every device now stores the wires it is the source of in its own block. When devices
+  are copied (`/clone`, a structure block, a world copy, a mod that copies chunks or levels), the copies are wired to each
+  other as the originals were, in the same level. A copy is never wired to the originals, and a wire whose other end was
+  not copied into the same level is not re-created. If the other end loads later, the wire appears when it does.
+  Wires made before 0.12.0 are stored in their blocks the next time the devices are loaded.
+- **Raw Links in a level that keeps to itself.** In such a level a Raw Link's topic gets the level in front of its name:
+  `door` on a shared channel becomes `mineqtt/shared/instances/<namespace>/<level path>/door`, and a private one
+  `.../raw/players/<owner>/instances/<namespace>/<level path>/door`. A lever in one copy no longer switches the output
+  in every other copy. The player who set the link is told the topic it uses.
+- **Reaching the real world from a copy.** `/mineqtt devices raw <device> scope global` gives one Raw Link its plain
+  topic back, so a device in every copy can switch the same real lamp; `scope level` is the default. It needs the right
+  to configure the device. The device screen has no control for it yet (see *Known limitations*).
+- **Copies named after their level.** A device copied into an instance level is called `<name> [<level>]`, for example
+  `Door [session 12]`, instead of `<name> (copy)`. Copies elsewhere keep the `(copy)` name.
+
+### For server admins
+
+- **Instance devices stay out of the way.** Devices in an instance level are not exposed to Home Assistant and get no
+  Home Assistant binding. `/mineqtt devices list` leaves them out and says how many there are;
+  `/mineqtt devices list instances` shows them. The Bridge Console and the Configurator's explorer list them only for
+  a player who stands in that level.
+- **`/mineqtt devices info`** says what a device's level is (an instance of which level, whether it keeps its Raw Links
+  to itself), which device it is a copy of, and which of its wires wait for the other end or were not copied.
+- **Cleanup.** When an instance level is deleted, MineQTT forgets its devices and wires and clears the retained
+  messages they published (device state, Raw Links). Levels deleted while the server was stopped are cleaned up at the
+  next start. Devices of a level that is only unloaded are kept.
+- **`mineqtt/<bridgeId>/instances/<namespace>/<level path>`** (retained) names an instance level's origin while the
+  level exists, so an automation can match `mineqtt/shared/instances/<namespace>/<path>/+/door` to a room.
+- All of the instance behaviour needs the DynamicDimensions mod 1.1.0 or newer on the server; without it nothing changes
+  but the wires.
+
+### Known limitations
+
+- **Raw Link scope:** it is set by command only. The device screen's *Advanced* tab does not show it, and copying a
+  device's settings to another device does not carry `scope global`.
+- **Retained Raw Link topics of a deleted level** are cleared while the broker is connected. If the server stops with
+  the broker unreachable right after a level was deleted, such a topic can stay on the broker.
+- **Wires to a device outside the copy** (in another level) are dropped; `devices info` lists them.
+
+### For developers
+
+- `WireMirror` holds a device's outgoing wires in its block data; the registry stays the source of truth and re-creates
+  mirrored wires at attach, by the copy's origin id.
+- `InstanceLevels` is the hook for level metadata (origin, isolated) and level deletion; `DynamicDimensionsBridge`
+  fills it by reflection, so no version needs the library to compile.
+- `RawTopics` resolves channels with a level scope; `verifyRawTopics` and the new `verifyWireMirror` cover both.
+
 ## 0.11.1 (the security update)
 
 0.11.1 turns MineQTT into a security system for your base and your Home Assistant: a Vibration Sensor hears

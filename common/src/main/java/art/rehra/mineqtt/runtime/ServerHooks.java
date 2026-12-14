@@ -6,9 +6,11 @@ import dev.architectury.event.events.common.ChunkEvent;
 //?}
 import dev.architectury.event.events.common.LifecycleEvent;
 import dev.architectury.event.events.common.TickEvent;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 
 import java.util.function.Consumer;
 
@@ -52,6 +54,22 @@ public final class ServerHooks {
      */
     public static void tagsUpdated(boolean client) {
         if (!client) MineqttRuntime.current().ifPresent(runtime -> runtime.discovery().refreshDynamicOptions());
+    }
+
+    /** A mod created a level at runtime, or changed what it says about one ({@code InstanceLevels}). */
+    public static void levelChanged(MinecraftServer server, ResourceKey<Level> level) {
+        ifRunning(server, runtime -> {
+            runtime.devices().levelScopeChanged(level);
+            runtime.devices().publishInstance(level);
+        });
+    }
+
+    /**
+     * A mod deleted a level for good. One deleted while this server starts is found by the runtime's own start
+     * ({@code DeviceRuntime.forgetDeletedLevels}).
+     */
+    public static void levelDeleted(MinecraftServer server, ResourceKey<Level> level) {
+        ifRunning(server, runtime -> runtime.devices().levelDeleted(level));
     }
 
     private static void ifRunning(MinecraftServer server, Consumer<MineqttRuntime> action) {

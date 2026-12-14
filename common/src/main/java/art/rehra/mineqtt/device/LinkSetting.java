@@ -108,6 +108,12 @@ public record LinkSetting<T>(String key, PortType kind, Gate gate, Function<Json
     /** The QoS an output publishes with. */
     public static final LinkSetting<Integer> RAW_QOS = new LinkSetting<>("raw.qos", PortType.integer(0, 1), Gate.CONFIGURE,
             json -> DataResult.success(json.getAsInt()));
+    /**
+     * Whether the channel passes through the scope of a level that keeps its Raw Links to itself ({@link InstanceLevels}):
+     * on, it resolves as in any other level and every copy of the level shares the topic. Off by default.
+     */
+    public static final LinkSetting<Boolean> RAW_GLOBAL = new LinkSetting<>("raw.global", PortType.BOOL, Gate.CONFIGURE,
+            json -> DataResult.success(Coerce.bool(json).orElseThrow()));
     /** The custom on payload; empty removes it. */
     public static final LinkSetting<String> RAW_ON = new LinkSetting<>("raw.on", PortType.text(MAX_PAYLOAD_BYTES), Gate.CONFIGURE,
             LinkSetting::payload);
@@ -160,7 +166,7 @@ public record LinkSetting<T>(String key, PortType kind, Gate gate, Function<Json
      */
     public static final LinkSetting<Boolean> TWIN_RESUME = new LinkSetting<>("twin.resume", PortType.event("press"), Gate.CONFIGURE,
             json -> DataResult.success(Boolean.TRUE));
-    private static final List<LinkSetting<?>> ALL = List.of(NAME, EXPOSE, ACCESS, RAW_CHANNEL, RAW_PRIVATE, RAW_TOPIC, RAW_RETAIN, RAW_QOS, RAW_ON, RAW_OFF,
+    private static final List<LinkSetting<?>> ALL = List.of(NAME, EXPOSE, ACCESS, RAW_CHANNEL, RAW_PRIVATE, RAW_TOPIC, RAW_RETAIN, RAW_QOS, RAW_GLOBAL, RAW_ON, RAW_OFF,
             TWIN_ENTITY, TWIN_DEVICE, TWIN_PRESET, TWIN_CONTROL, TWIN_PATH, TWIN_INVERT, TWIN_MIN, TWIN_MAX, TWIN_DECIMALS, TWIN_UNAVAILABLE,
             TWIN_RESUME);
     /** The names {@code twin.<name>} of the fixed twin keys, which no target may take. */
@@ -173,7 +179,7 @@ public record LinkSetting<T>(String key, PortType kind, Gate gate, Function<Json
 
     /**
      * The link settings of a device of {@code type}: name, exposure and access; with a Raw Link its channel, private
-     * channel and topic, and for an output its retain and QoS (an input's subscription has neither); custom payloads
+     * channel, topic and passthrough, and for an output its retain and QoS (an input's subscription has neither); custom payloads
      * when its type has them.
      */
     public static List<LinkSetting<?>> of(DeviceType type) {
@@ -182,6 +188,7 @@ public record LinkSetting<T>(String key, PortType kind, Gate gate, Function<Json
             settings.add(RAW_CHANNEL);
             settings.add(RAW_PRIVATE);
             settings.add(RAW_TOPIC);
+            settings.add(RAW_GLOBAL);
             if (spec.direction() == RawLinkSpec.Direction.OUT) {
                 // An output of events is never retained.
                 if (spec.level()) settings.add(RAW_RETAIN);

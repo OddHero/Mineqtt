@@ -144,6 +144,11 @@ public final class TopicAcl {
         return List.of("mineqtt/shared/#", base + "/" + bridgeId + "/raw/#");
     }
 
+    /** The filter that matches {@code topic} in every owner's private subtree. */
+    public String privateFilter(String topic) {
+        return playersRoot + "/+/" + topic;
+    }
+
     /** Where a private-mode topic of {@code owner} lives; an empty topic is the root of the owner's subtree. */
     public String privateTopic(UUID owner, String topic) {
         String root = playersRoot + "/" + owner;

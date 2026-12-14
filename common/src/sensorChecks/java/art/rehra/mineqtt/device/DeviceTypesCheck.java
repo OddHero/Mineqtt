@@ -682,18 +682,18 @@ public final class DeviceTypesCheck {
     }
 
     private static void linkSettings() {
-        check(keys(SmartLamp.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.on", "raw.off",
+        check(keys(SmartLamp.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.global", "raw.on", "raw.off",
                 "twin.entity", "twin.device", "twin.preset", "twin.unavailable", "twin.control", "twin.resume")),
                 "A Raw Link input has no retain and no QoS; the lamp's twin keys come last, control last (M3-9), then Resume (M3-13)");
-        check(keys(RedstoneOutput.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.on", "raw.off",
+        check(keys(RedstoneOutput.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.global", "raw.on", "raw.off",
                 "twin.entity", "twin.device", "twin.preset", "twin.path", "twin.invert", "twin.min", "twin.max", "twin.unavailable", "twin.control", "twin.resume")),
                 "The output's Raw Link is an input too; its twin keys have the path and range rows (M3-12)");
-        check(keys(SmartPlug.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.on", "raw.off",
+        check(keys(SmartPlug.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.global", "raw.on", "raw.off",
                 "twin.entity", "twin.device", "twin.preset", "twin.unavailable", "twin.control", "twin.resume")), "The plug's twin keys have no rows (M3-12)");
-        check(keys(RedstoneInput.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.retain", "raw.qos",
+        check(keys(RedstoneInput.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.global", "raw.retain", "raw.qos",
                 "raw.on", "raw.off", "twin.target", "twin.resume")),
                 "A Raw Link output has retain and QoS; the input's one twin target comes last (M3-14), then Resume (M3-13)");
-        check(keys(PresenceSensor.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.retain", "raw.qos")),
+        check(keys(PresenceSensor.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.global", "raw.retain", "raw.qos")),
                 "The presence sensor's count has no custom payloads");
         check(keys(ClimateSensor.TYPE.linkSettings()).equals(keys(PresenceSensor.TYPE.linkSettings())), "The climate sensor's reading has no custom payloads");
         check(keys(base("n").build().linkSettings()).equals(List.of("name", "expose", "access")), "A type without a Raw Link");
@@ -1786,7 +1786,7 @@ public final class DeviceTypesCheck {
                 && spec.grammar().command("", ValueCodecs.CustomPayloads.NONE).isEmpty()
                 && spec.grammar().command("€".repeat(400), ValueCodecs.CustomPayloads.NONE).orElseThrow().get("message").getAsString().length() == 255,
                 "Raw text is the message (blank clears it, an empty payload commands nothing), capped at 255");
-        check(keys(type.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic",
+        check(keys(type.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.global",
                 "twin.entity", "twin.device", "twin.preset", "twin.path", "twin.min", "twin.max", "twin.decimals", "twin.unavailable")), "Panel link settings: " + keys(type.linkSettings()));
 
         // What clients draw: finished lines, the title only while mirrored, a point in time as itself.
@@ -2006,7 +2006,7 @@ public final class DeviceTypesCheck {
         RawLink retained = new RawLink("home/hall/switch", RawLinkSpec.Direction.OUT, null, null, 0, true, null, false, null, 1, null, RawLink.Edges.BOTH);
         check(!retained.effectiveRetain(spec) && !RawRetain.retains(retained, spec) && RawRetain.destroyed(retained, spec).isEmpty(),
                 "An event link is never retained, whatever its override, and leaves nothing behind");
-        check(keys(WallSwitch.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.qos",
+        check(keys(WallSwitch.TYPE.linkSettings()).equals(List.of("name", "expose", "access", "raw.channel", "raw.private", "raw.topic", "raw.global", "raw.qos",
                         "twin.left", "twin.right", "twin.resume")),
                 "A Raw Link of events has QoS but no retain and no payloads");
         boolean refused = false;

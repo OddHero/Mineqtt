@@ -9,6 +9,7 @@ import art.rehra.mineqtt.device.DefaultWiring;
 import art.rehra.mineqtt.device.DeviceConfig;
 import art.rehra.mineqtt.device.DeviceGroup;
 import art.rehra.mineqtt.device.DeviceRecord;
+import art.rehra.mineqtt.device.InstanceLevels;
 import art.rehra.mineqtt.device.DeviceRegistry;
 import art.rehra.mineqtt.device.DeviceRuntime;
 import art.rehra.mineqtt.device.DeviceType;
@@ -19,6 +20,7 @@ import art.rehra.mineqtt.device.Port;
 import art.rehra.mineqtt.device.Setting;
 import art.rehra.mineqtt.device.TwinRules;
 import art.rehra.mineqtt.device.ValueCodecs;
+import art.rehra.mineqtt.device.WireMirror;
 import art.rehra.mineqtt.flow.core.Endpoint;
 import art.rehra.mineqtt.flow.core.Mapping;
 import art.rehra.mineqtt.flow.core.Scope;
@@ -190,7 +192,10 @@ public class MineQTTCommands {
                 .requires(source -> AclContext.mayExpose(source.permissions()))
                 .then(Commands.literal("list")
                         .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                        .executes(context -> withRuntime(context, runtime -> listDevices(context.getSource(), runtime))))
+                        .executes(context -> withRuntime(context, runtime -> listDevices(context.getSource(), runtime, false)))
+                        // With the devices of instance levels (the sessions of a room), which the plain list leaves out.
+                        .then(Commands.literal("instances")
+                                .executes(context -> withRuntime(context, runtime -> listDevices(context.getSource(), runtime, true)))))
                 .then(Commands.literal("info")
                         .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
                         .then(Commands.argument("device", StringArgumentType.word()).suggests(DEVICE_SLUGS)
@@ -248,6 +253,10 @@ public class MineQTTCommands {
                                 .then(Commands.literal("qos")
                                         .then(Commands.literal("0").executes(context -> rawValue(context, LinkSetting.RAW_QOS, new JsonPrimitive(0))))
                                         .then(Commands.literal("1").executes(context -> rawValue(context, LinkSetting.RAW_QOS, new JsonPrimitive(1)))))
+                                // In a level that keeps its Raw Links to itself: this level's own topic, or the one every level shares.
+                                .then(Commands.literal("scope")
+                                        .then(Commands.literal("level").executes(context -> rawValue(context, LinkSetting.RAW_GLOBAL, new JsonPrimitive(false))))
+                                        .then(Commands.literal("global").executes(context -> rawValue(context, LinkSetting.RAW_GLOBAL, new JsonPrimitive(true)))))
                                 .then(Commands.literal("on")
                                         .then(Commands.argument("payload", StringArgumentType.greedyString())
                                                 .executes(context -> rawText(context, LinkSetting.RAW_ON, "payload"))))
@@ -753,13 +762,16 @@ public class MineQTTCommands {
         return "\n" + telemetry.statusLine(telemetry.sample());
     }
 
-    private static int listDevices(CommandSourceStack source, MineqttRuntime runtime) {
-        Collection<DeviceRecord> records = runtime.registry().records();
+    private static int listDevices(CommandSourceStack source, MineqttRuntime runtime, boolean instances) {
+        Collection<DeviceRecord> all = runtime.registry().records();
+        List<DeviceRecord> records = all.stream().filter(record -> instances || !runtime.devices().inInstance(record)).toList();
+        int hidden = all.size() - records.size();
+        String more = hidden == 0 ? "" : " (and " + hidden + " in instance levels: /mineqtt devices list instances)";
         if (records.isEmpty()) {
-            source.sendSuccess(() -> Component.literal("No devices registered"), false);
+            source.sendSuccess(() -> Component.literal("No devices registered" + more), false);
             return 0;
         }
-        StringBuilder text = new StringBuilder(records.size() + " devices:");
+        StringBuilder text = new StringBuilder(records.size() + " devices" + more + ":");
         for (DeviceRecord record : records) {
             text.append("\n").append(record.slug()).append(" - ").append(record.name()).append(" (").append(record.type()).append(") ")
                     .append(runtime.devices().isAttached(record.id()) ? "loaded" : runtime.devices().fault(record.pos()).isPresent() ? "faulted" : "unloaded")
@@ -787,6 +799,7 @@ public class MineQTTCommands {
                 + (record.legacyUniqueId() == null ? "" : "\nv1 unique_id: " + record.legacyUniqueId()
                         + (runtime.registry().legacyDiscoveryMigrated(record.legacyUniqueId()) ? " (migrated)" : " (migration pending)"))
                 + "\nGroup: " + (group == null ? "none" : group.slug())
+                + copyInfo(runtime, record)
                 + (runtime.devices().legacyItems(record.id()) > 0
                 ? "\nLegacy items: " + runtime.devices().legacyItems(record.id()) + " from its old slots; /mineqtt devices eject " + record.slug() : "")
                 + runtime.devices().status(record.id()).map(status -> "\nStatus: " + status).orElse("")
@@ -797,6 +810,31 @@ public class MineQTTCommands {
                 + (record.pending() == null ? "" : "\nQueued: " + DeviceRuntime.shown(record.pending().toString()));
         source.sendSuccess(() -> Component.literal(text), false);
         return 1;
+    }
+
+    /**
+     * {@code devices info}'s copy lines: the device it was copied from, and the wires its block carries that are not in
+     * the registry ({@link WireMirror}): waiting for a copy of their peer, or not copied because the peer stood in another
+     * level.
+     */
+    private static String copyInfo(MineqttRuntime runtime, DeviceRecord record) {
+        StringBuilder text = new StringBuilder();
+        InstanceLevels.Info level = InstanceLevels.info(runtime.server(), record.pos().dimension());
+        if (level.origin().isPresent() || level.isolated()) {
+            String instance = level.origin().map(origin -> "an instance of " + origin.identifier()).orElse("");
+            String keeps = level.isolated() ? "keeps its Raw Links to itself" : "";
+            text.append("\nLevel: ").append(instance).append(instance.isEmpty() || keeps.isEmpty() ? "" : ", ").append(keeps);
+        }
+        if (record.origin() != null) {
+            DeviceRecord origin = runtime.registry().record(record.origin());
+            text.append("\nCopy of: ").append(origin == null ? record.origin() + " (no longer registered)" : origin.slug() + " (" + describe(origin) + ")");
+        }
+        for (WireMirror.Entry entry : runtime.devices().waitingWires(record.id())) {
+            DeviceRecord peer = runtime.registry().record(entry.peer());
+            text.append(entry.notCopied() ? "\nWire not copied (its peer is in another level): " : "\nWire waiting for its peer's copy: ")
+                    .append(entry.describe(peer == null ? entry.peer().toString() : peer.slug()));
+        }
+        return text.toString();
     }
 
     /**

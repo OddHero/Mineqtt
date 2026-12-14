@@ -91,7 +91,9 @@ public final class ExplorerDirectory {
         Function<DeviceRecord, Optional<Room>> roomOf = runtime.registry()::roomOf;
         Predicate<DeviceRecord> owns = record -> player.getUUID().equals(record.owner());
         Predicate<UUID> configures = devices.configurer(player);
-        Collection<DeviceRecord> records = runtime.registry().records();
+        // The devices of an instance level (a session of a room) are found only from inside it.
+        Collection<DeviceRecord> records = runtime.registry().records().stream()
+                .filter(record -> record.pos().dimension().equals(player.level().dimension()) || !devices.inInstance(record)).toList();
         List<ExplorerPage.RoomRef> rooms = rooms(matching(records, scope, owns, configures, "", "", roomOf), roomOf);
         List<Listed> listed = new ArrayList<>();
         for (DeviceRecord record : matching(records, scope, owns, configures, query, room, roomOf)) listed.add(Listed.of(record, roomOf.apply(record)));

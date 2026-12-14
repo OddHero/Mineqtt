@@ -719,6 +719,7 @@
   "mineqtt.raw_link.refused": "Raw Link of %s on %s is refused: %s",
   "mineqtt.raw_link.more_notices": "...and %s more Raw Link changes; the server log lists them.",
   "mineqtt.raw_link.shared": "Raw Link of %s: %s is not allowed as written on this server, so it uses %s.",
+  "mineqtt.raw_link.scoped": "Raw Link of %s: %s stays in this world, as %s.",
   "mineqtt.twin.refused": "Home Assistant binding of %s to %s is refused: %s",
   "mineqtt.twin.healed": "Home Assistant binding of %s to %s works again.",
   "mineqtt.twin.timeout": "%s: no change from Home Assistant",

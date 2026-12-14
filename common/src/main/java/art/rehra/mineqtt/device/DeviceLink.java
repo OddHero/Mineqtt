@@ -59,6 +59,8 @@ public final class DeviceLink {
     public static final String LEGACY_ITEMS = "legacyItems";
     /** The key of the twin binding in the compound (M3 plan D14); absent for a device without one, the version stays 3. */
     public static final String TWIN_KEY = "twin";
+    /** The key of the wire mirror ({@link WireMirror}); absent for a device that is the source of no wire, the version stays 3. */
+    public static final String WIRES_KEY = "wires";
 
     /** What removing a block entity means for its device. */
     public enum Removal {
@@ -81,6 +83,7 @@ public final class DeviceLink {
     private boolean privateMode;
     private List<ItemStackWithSlot> legacyItems = List.of();
     private String lastTab = "";
+    private List<WireMirror.Entry> wireMirror = List.of();
     // Runtime state, never saved.
     private int loadedVersion = VERSION;
     private LegacyNbtV1.@Nullable Snapshot pendingV1;
@@ -150,6 +153,7 @@ public final class DeviceLink {
         raw = data.read("raw", RawLink.CODEC).orElse(null);
         // Only a type with a twin adapter keeps a binding; one that breaks the binding rules reads as none.
         twin = type.twin().isPresent() ? data.read(TWIN_KEY, BindingCodecs.CODEC).orElse(null) : null;
+        wireMirror = data.listOrEmpty(WIRES_KEY, WireMirror.Entry.CODEC).stream().toList();
         if (loadedVersion <= VERSION_M1) {
             privateMode = input.getBooleanOr(LegacyNbtV1.PRIVATE_MODE, false);
             legacyItems = LegacyNbtV1.items(input);
@@ -181,6 +185,10 @@ public final class DeviceLink {
         data.storeNullable("raw", RawLink.CODEC, raw);
         // An unbound device writes no key, so its data stays as an M2 device's.
         data.storeNullable(TWIN_KEY, BindingCodecs.CODEC, twin);
+        if (!wireMirror.isEmpty()) {
+            ValueOutput.TypedOutputList<WireMirror.Entry> wires = data.list(WIRES_KEY, WireMirror.Entry.CODEC);
+            wireMirror.forEach(wires::add);
+        }
         if (privateMode) data.putBoolean("private", true);
         if (!legacyItems.isEmpty()) {
             ValueOutput.TypedOutputList<ItemStackWithSlot> items = data.list(LEGACY_ITEMS, ItemStackWithSlot.CODEC);
@@ -321,6 +329,8 @@ public final class DeviceLink {
         id = UUID.randomUUID();
         // Items copied with the data were never in this block: ejecting or breaking it must not make them.
         legacyItems = List.of();
+        // A placed item is a new device: wires copied with its data never belonged to it.
+        wireMirror = List.of();
         name = "";
         slug = "";
         owner = placer;
@@ -564,6 +574,18 @@ public final class DeviceLink {
 
     public void setLastTab(String lastTab) {
         this.lastTab = lastTab;
+    }
+
+    /** The wires the device is the source of, as its block carries them to a copy ({@link WireMirror}). */
+    public List<WireMirror.Entry> wireMirror() {
+        return wireMirror;
+    }
+
+    /** @return whether the mirror changed, so the block entity has to be saved */
+    boolean setWireMirror(List<WireMirror.Entry> entries) {
+        if (wireMirror.equals(entries)) return false;
+        wireMirror = List.copyOf(entries);
+        return true;
     }
 
     /**

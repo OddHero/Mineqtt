@@ -57,7 +57,8 @@ die() { echo "lane: $*" >&2; exit 1; }
 # remote, which runs other projects too: only the mineqtt-lane namespace is allowed.
 [[ $PREFIX =~ ^mineqtt-lane[a-z0-9_-]*$ ]] \
     || die "MINEQTT_LANE_PREFIX must start with mineqtt-lane (lowercase letters, digits, - or _): '$PREFIX'"
-prop() { sed -n "s/^$1=//p" "$REPO/gradle.properties" | tr -d '\r'; }
+# A property of the build: the root gradle.properties, else the 26.2 node's, which holds what differs per Minecraft version.
+prop() { cat "$REPO/gradle.properties" "$REPO/versions/26.2/gradle.properties" | sed -n "s/^$1=//p" | tr -d '\r' | head -n 1; }
 
 if [ -n "${MINEQTT_LANE_STATE_DIR:-}" ]; then
     STATE_DIR=$MINEQTT_LANE_STATE_DIR

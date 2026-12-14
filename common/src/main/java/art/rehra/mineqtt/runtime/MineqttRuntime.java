@@ -274,6 +274,7 @@ public final class MineqttRuntime {
         MineqttRuntime previous = running;
         if (previous != null) previous.pump.close();
         running = runtime;
+        runtime.devices.forgetDeletedLevels();
         runtime.logPauseOverride();
         runtime.logTwin();
         String incomplete = store.incompleteReason();

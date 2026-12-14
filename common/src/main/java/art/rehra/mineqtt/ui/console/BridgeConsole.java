@@ -114,7 +114,10 @@ public final class BridgeConsole {
         boolean operator = AclContext.isOp(player.permissions()) && DeviceAccess.mayBuild(player);
         DeviceRegistry registry = runtime.registry();
         Predicate<UUID> configures = runtime.devices().configurer(player);
-        List<ConsoleView.DeviceRow> devices = ConsoleView.visibleDevices(registry.records(), operator, configures, this::row);
+        // The devices of an instance level (a session of a room) are listed only for who stands in it.
+        List<DeviceRecord> listed = registry.records().stream()
+                .filter(record -> record.pos().dimension().equals(player.level().dimension()) || !runtime.devices().inInstance(record)).toList();
+        List<ConsoleView.DeviceRow> devices = ConsoleView.visibleDevices(listed, operator, configures, this::row);
         List<ConsoleView.GroupRow> groups = ConsoleView.visibleGroups(registry.groups(), operator, configures);
         return ConsoleView.of(pos, bridge(), world(operator), devices, groups, operator);
     }

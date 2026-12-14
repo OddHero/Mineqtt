@@ -252,6 +252,14 @@ public final class DeviceRuntime {
     // Devices one of whose links changed this tick (a wire made or removed, a peer renamed, a group joined): their open
     // screens get the new list at the end of the tick.
     private final Set<UUID> staleLinks = new LinkedHashSet<>();
+    // Devices whose outgoing wires changed this tick: a loaded one's block gets its wire mirror rewritten at the end of the
+    // tick (WireMirror), so a copy made of it carries its wires.
+    private final Set<UUID> staleMirrors = new LinkedHashSet<>();
+    // Mirrored wires of copies that wait for their peer's copy to attach, by where it will stand (WireMirror). Memory
+    // only: the source's block keeps the wire pending, and its next attach indexes it again.
+    private final Map<GlobalPos, Set<WaitingWire>> waitingWires = new HashMap<>();
+    // Deleted levels whose scope is swept: subscriptions that clear what is retained there, and the connected ticks left.
+    private final List<Sweep> sweeps = new ArrayList<>();
     // A group was made, removed, renamed, joined or left this tick: every open device screen gets its group page anew at
     // the end of the tick, as the groups each may join changed too.
     private boolean staleGroups;
@@ -830,6 +838,8 @@ public final class DeviceRuntime {
             viewedConnection = connection;
             staleViews.addAll(attached.keySet());
         }
+        writeMirrors();
+        tickSweeps();
         sendViews();
     }
 
@@ -844,6 +854,10 @@ public final class DeviceRuntime {
         ownerLookups.clear();
         staleViews.clear();
         staleLinks.clear();
+        writeMirrors();
+        waitingWires.clear();
+        sweeps.forEach(sweep -> sweep.subscriptions().forEach(Subscription::close));
+        sweeps.clear();
         staleGroups = false;
         bus.clear();
         commandSubscriptions.forEach(Subscription::close);
@@ -1228,6 +1242,7 @@ public final class DeviceRuntime {
             case DeviceConfig.RawTopic change -> editRaw(record, change, editor);
             case DeviceConfig.RawRetain change -> editRaw(record, change, editor);
             case DeviceConfig.RawQos change -> editRaw(record, change, editor);
+            case DeviceConfig.RawGlobal change -> editRaw(record, change, editor);
             case DeviceConfig.RawPayload change -> editRaw(record, change, editor);
             case DeviceConfig.Twin change -> editTwin(record, change, editor);
             case DeviceConfig.TwinResume ignored -> resumeTwin(record, editor);
@@ -1745,8 +1760,9 @@ public final class DeviceRuntime {
      * resolves; a typed topic
      * is used as typed when the ACL allows it for the editor and the owner ({@link DeviceConfig#typedTopicProblem}), and
      * refused otherwise. A channel sets the device's private mode ({@link DeviceLink#privateMode()}); a typed topic or a
-     * removed link clears it. Retain, QoS and the custom payloads change on the link as it is. The editor hears what came
-     * of it, and a link taken away turns its output off ({@link DeviceHost#rawRemoved}).
+     * removed link clears it. Retain, QoS and the custom payloads change on the link as it is. The passthrough
+     * ({@link RawLink#global()}) resolves the channel again, in its level's scope or out of it. The editor hears what
+     * came of it, and a link taken away turns its output off ({@link DeviceHost#rawRemoved}).
      */
     private Configured editRaw(DeviceRecord record, DeviceConfig.Change change, Editor editor) {
         BlockEntity blockEntity = attached.get(record.id());
@@ -1757,6 +1773,9 @@ public final class DeviceRuntime {
         RawLink before = link.raw();
         boolean needsLink = !(change instanceof DeviceConfig.RawChannel) && !(change instanceof DeviceConfig.RawTopic);
         if (before == null && needsLink) return Configured.refused(record.slug() + " has no Raw Link; give it a channel or a topic first");
+        if (change instanceof DeviceConfig.RawGlobal && before.channel() == null) {
+            return Configured.refused(record.slug() + "'s Raw Link uses the topic " + before.topic() + " as it is, which no level scopes; give it a channel first");
+        }
         if (change instanceof DeviceConfig.RawTopic typed && !typed.topic().isEmpty()) {
             Optional<String> problem = DeviceConfig.typedTopicProblem(runtime.acl(), editor, link.owner(), link.ownerName(),
                     runtime.server()::getProfilePermissions, typed.topic());
@@ -1774,10 +1793,13 @@ public final class DeviceRuntime {
             default -> link.privateMode();
         };
         RawLink after = switch (change) {
-            case DeviceConfig.RawChannel channel -> channel.channel().isEmpty() ? null : resolvedChannel(host, before, spec, channel.channel(), privateAfter);
+            case DeviceConfig.RawChannel channel -> channel.channel().isEmpty() ? null
+                    : resolvedChannel(record, host, before, spec, channel.channel(), privateAfter);
             case DeviceConfig.RawTopic typed -> typed.topic().isEmpty() ? null : RawLink.typed(typed.topic(), spec.direction(), before);
             case DeviceConfig.RawRetain retain -> before.withRetain(retain.retain());
             case DeviceConfig.RawQos qos -> before.withQos(qos.qos());
+            case DeviceConfig.RawGlobal scope -> RawTopics.recheck(before.withGlobal(scope.global()), privateAfter, runtime.acl(), link.owner(),
+                    registry.ownerLiterals(link.owner()), rawScope(record));
             case DeviceConfig.RawPayload payload -> before.withCustomPayloads(payload.on()
                     ? new ValueCodecs.CustomPayloads(payload.payload(), before.off()) : new ValueCodecs.CustomPayloads(before.on(), payload.payload()));
             default -> throw new IllegalArgumentException("Not a Raw Link change: " + change);
@@ -1800,12 +1822,108 @@ public final class DeviceRuntime {
         return Configured.applied(record.slug() + "'s Raw Link: " + rawStatus(record, link));
     }
 
-    // A channel resolved for the device's owner now, in their private subtree or not; the payloads, QoS, retain override
-    // and state echo of the old link stay.
-    private RawLink resolvedChannel(DeviceHost host, @Nullable RawLink before, RawLinkSpec spec, String channel, boolean privateMode) {
+    // A channel resolved for the device's owner now, in their private subtree or not, and in the scope of its level unless
+    // the old link passes through it; the payloads, QoS, retain override, state echo and passthrough of the old link stay.
+    private RawLink resolvedChannel(DeviceRecord record, DeviceHost host, @Nullable RawLink before, RawLinkSpec spec, String channel,
+                                    boolean privateMode) {
         DeviceLink link = host.deviceLink();
-        RawTopics.Resolution resolution = RawTopics.resolve(channel, privateMode, runtime.acl(), link.owner(), registry.ownerLiterals(link.owner()));
+        String scope = before != null && before.global() ? null : rawScope(record);
+        RawTopics.Resolution resolution = RawTopics.resolve(channel, privateMode, runtime.acl(), link.owner(), registry.ownerLiterals(link.owner()), scope);
         return before == null ? resolution.link(spec.direction(), false) : before.resolvedTo(resolution);
+    }
+
+    /** Whether a device stands in a level that is an instance of another one: a session's copy of a room's device. */
+    public boolean inInstance(DeviceRecord record) {
+        return InstanceLevels.info(runtime.server(), record.pos().dimension()).origin().isPresent();
+    }
+
+    /**
+     * Publishes what the bridge tells about a level another mod created ({@link InstanceLevels#describe}), retained; a
+     * level it says nothing about has its message cleared.
+     */
+    public void publishInstance(ResourceKey<Level> level) {
+        if (stopping) return;
+        InstanceLevels.Info info = InstanceLevels.info(runtime.server(), level);
+        String topic = topics().instance(InstanceLevels.scope(level));
+        mqtt().publish(info.equals(InstanceLevels.Info.NONE) ? Outbound.clear(topic) : Outbound.state(topic, InstanceLevels.describe(level, info)));
+    }
+
+    /**
+     * A level was deleted for good ({@link InstanceLevels}): its devices are forgotten with their wires, their group
+     * memberships and their retained topics, the level's own message is cleared, and so is what its Raw Links left
+     * retained under its scope ({@link RawTopics#scopeFilters}). Never for a level that is merely unloaded.
+     *
+     * @return the number of devices forgotten
+     */
+    public int levelDeleted(ResourceKey<Level> level) {
+        List<DeviceRecord> gone = registry.records().stream().filter(record -> record.pos().dimension().equals(level)).toList();
+        gone.forEach(record -> forget(record, false));
+        waitingWires.keySet().removeIf(pos -> pos.dimension().equals(level));
+        if (!gone.isEmpty()) MineQTT.LOGGER.info("Level {} was deleted: forgot its {} devices", level.identifier(), gone.size());
+        if (stopping) return gone.size();
+        String scope = InstanceLevels.scope(level);
+        mqtt().publish(Outbound.clear(topics().instance(scope)));
+        // Retained messages arrive at once; a broker that is down gets the time once it is back.
+        List<Subscription> subscriptions = new ArrayList<>();
+        for (String filter : RawTopics.scopeFilters(scope, runtime.acl())) {
+            subscriptions.add(mqtt().subscribe(filter, SWEEP, inbound -> {
+                if (inbound.retained() && inbound.payload().length > 0) mqtt().publish(Outbound.clear(inbound.topic()));
+            }));
+        }
+        sweeps.add(new Sweep(subscriptions, new int[]{SWEEP_TICKS}));
+        runtime.workQueued();
+        return gone.size();
+    }
+
+    /**
+     * At the start: the levels deleted while MineQTT did not run (a session a stop interrupted is discarded at the next
+     * start, before this runtime exists). A level that is unloaded, or that no mod knows any more, keeps its devices.
+     */
+    public void forgetDeletedLevels() {
+        Set<ResourceKey<Level>> levels = new LinkedHashSet<>();
+        registry.records().forEach(record -> levels.add(record.pos().dimension()));
+        for (ResourceKey<Level> level : levels) {
+            if (runtime.server().getLevel(level) == null && InstanceLevels.wasDeleted(runtime.server(), level)) levelDeleted(level);
+        }
+    }
+
+    // Stored retained messages only, of any size a Raw Link may have published; own publishes come back unretained.
+    private static final SubOptions SWEEP = new SubOptions(1, true, false, 64 * 1024, null);
+    // How long a sweep listens once connected: retained messages come with the SUBACK.
+    private static final int SWEEP_TICKS = 200;
+
+    private record Sweep(List<Subscription> subscriptions, int[] ticksLeft) {
+    }
+
+    private void tickSweeps() {
+        if (sweeps.isEmpty() || !mqtt().state().isConnected()) return;
+        sweeps.removeIf(sweep -> {
+            if (--sweep.ticksLeft()[0] > 0) return false;
+            sweep.subscriptions().forEach(Subscription::close);
+            return true;
+        });
+    }
+
+    // The scope the Raw Links of a device resolve into: its level's, when the level keeps its Raw Links to itself.
+    private @Nullable String rawScope(DeviceRecord record) {
+        return InstanceLevels.rawScope(runtime.server(), record.pos().dimension());
+    }
+
+    /**
+     * A level started or stopped keeping its Raw Links to itself ({@link InstanceLevels}): the channels of its loaded
+     * devices resolve again, into its scope or out of it; unloaded devices follow at their next attach. Moves reach the
+     * players, and a retaining output leaves its old topic off.
+     */
+    public void levelScopeChanged(ResourceKey<Level> level) {
+        if (stopping) return;
+        for (BlockEntity blockEntity : List.copyOf(attached.values())) {
+            DeviceHost host = requireHost(blockEntity);
+            DeviceLink link = host.deviceLink();
+            DeviceRecord record = registry.record(link.id());
+            if (record == null || link.raw() == null || !record.pos().dimension().equals(level)) continue;
+            RawLink before = link.raw();
+            if (reResolve(blockEntity, record, host)) rawChanged(host, before);
+        }
     }
 
     /** A command or state as chat replies show it: long ones are cut, the broker has the full JSON. */
@@ -2314,8 +2432,113 @@ public final class DeviceRuntime {
 
     // These wires' devices list them: their open screens get the new list at the end of the tick. Asked before a removal.
     private void linksChanged(Collection<Wire> wires) {
+        wires.forEach(wire -> {
+            if (wire.from() instanceof Endpoint.PortRef source) staleMirrors.add(source.node());
+        });
         if (stopping) return;
         wires.forEach(wire -> staleLinks.addAll(LinkRules.devices(registry, wire)));
+    }
+
+    // A mirrored wire of a copy, waiting for its peer's copy to attach.
+    private record WaitingWire(UUID source, WireMirror.Entry entry) {
+    }
+
+    // The wire mirrors of the loaded devices whose outgoing wires changed this tick, rewritten from the registry.
+    private void writeMirrors() {
+        if (staleMirrors.isEmpty()) return;
+        List<UUID> stale = List.copyOf(staleMirrors);
+        staleMirrors.clear();
+        for (UUID id : stale) {
+            BlockEntity blockEntity = attached.get(id);
+            DeviceRecord record = registry.record(id);
+            if (blockEntity == null || record == null) continue;
+            DeviceLink link = requireHost(blockEntity).deviceLink();
+            writeMirror(blockEntity, record, link, link.wireMirror().stream().filter(WireMirror.Entry::pending).filter(entry -> !landed(record, entry)).toList());
+        }
+    }
+
+    // A device's wire mirror: its wires in the registry, then the mirrored wires still waiting for a peer.
+    private void writeMirror(BlockEntity blockEntity, DeviceRecord record, DeviceLink link, List<WireMirror.Entry> waiting) {
+        List<WireMirror.Entry> entries = WireMirror.merge(WireMirror.of(registry.wiresOf(record.id()), record.id(), record.pos(), id -> {
+            DeviceRecord peer = registry.record(id);
+            return peer == null ? null : peer.pos();
+        }), waiting);
+        if (link.setWireMirror(entries)) blockEntity.setChanged();
+    }
+
+    /**
+     * Re-makes the wires a device's block carries ({@link WireMirror}) at its attach, then rewrites the mirror from the
+     * registry. A copy, or a block the registry never saw (an imported room), lands every mirrored wire; any other device
+     * only those still pending, as the registry is the truth about its wires (one removed while it was unloaded stays
+     * removed).
+     *
+     * @param arrived whether the device is new to the registry and not placed by a player
+     */
+    private void settleMirror(BlockEntity blockEntity, DeviceRecord record, DeviceLink link, boolean arrived) {
+        List<WireMirror.Entry> waiting = new ArrayList<>();
+        for (WireMirror.Entry entry : link.wireMirror()) {
+            if (!arrived && !entry.pending()) continue;
+            if (!landMirrored(record, entry)) waiting.add(entry.asPending());
+        }
+        writeMirror(blockEntity, record, link, waiting);
+    }
+
+    // The mirrored wires that waited for a device at this position, landed now that one attached there.
+    private void landWaiting(DeviceRecord arrived) {
+        Set<WaitingWire> waiting = waitingWires.remove(arrived.pos());
+        if (waiting == null) return;
+        for (WaitingWire wire : waiting) {
+            DeviceRecord source = registry.record(wire.source());
+            if (source != null && landMirrored(source, wire.entry())) staleMirrors.add(source.id());
+        }
+    }
+
+    /**
+     * Lands one mirrored wire of device {@code source}: a wire to the device that stands at the wire's offset in the same
+     * level and is its peer or a copy of it ({@link WireMirror#answers}). A wire like it that exists already counts as
+     * landed. A copy's wire is mechanical, so neither CONFIGURE nor the wire limit is asked; a wire whose ports no longer
+     * fit is dropped with a log line.
+     *
+     * @return whether the wire is settled; false when it waits for its peer (indexed) or can never land (another level)
+     */
+    private boolean landMirrored(DeviceRecord source, WireMirror.Entry entry) {
+        Optional<GlobalPos> wanted = WireMirror.wanted(entry, source.pos());
+        if (wanted.isEmpty()) return false;
+        DeviceRecord peer = registry.at(wanted.get());
+        if (peer == null || peer.id().equals(source.id()) || !WireMirror.answers(entry, peer.id(), peer.origin())) {
+            if (!stopping) waitingWires.computeIfAbsent(wanted.get(), pos -> new LinkedHashSet<>()).add(new WaitingWire(source.id(), entry.asPending()));
+            return false;
+        }
+        Wire wire = WireMirror.land(entry, source.id(), peer.id(), UUID.randomUUID());
+        if (registry.wiresFrom(wire.from()).stream().anyMatch(existing -> existing.to().equals(wire.to()))) return true;
+        Optional<String> problem = RegistryWiring.problem(registry, wire.from(), wire.to(), wire.mapping());
+        if (problem.isPresent()) {
+            MineQTT.LOGGER.info("Device {} carried a wire to {} that no longer fits ({}); dropping it", source.slug(), peer.slug(), problem.get());
+            return true;
+        }
+        registry.addWire(wire);
+        linksChanged(List.of(wire));
+        seed(wire);
+        return true;
+    }
+
+    // Whether a pending mirrored wire of device source exists in the registry now.
+    private boolean landed(DeviceRecord source, WireMirror.Entry entry) {
+        Optional<GlobalPos> wanted = WireMirror.wanted(entry, source.pos());
+        DeviceRecord peer = wanted.map(registry::at).orElse(null);
+        if (peer == null || !WireMirror.answers(entry, peer.id(), peer.origin())) return false;
+        Wire wire = WireMirror.land(entry, source.id(), peer.id(), Util.NIL_UUID);
+        return registry.wiresFrom(wire.from()).stream().anyMatch(existing -> existing.to().equals(wire.to()));
+    }
+
+    /**
+     * The mirrored wires of a device that are not in the registry: waiting for a peer's copy, or never copied because the
+     * peer stood in another level ({@code /mineqtt devices info}). Empty for an unloaded device.
+     */
+    public List<WireMirror.Entry> waitingWires(UUID id) {
+        BlockEntity blockEntity = attached.get(id);
+        if (blockEntity == null) return List.of();
+        return requireHost(blockEntity).deviceLink().wireMirror().stream().filter(WireMirror.Entry::pending).toList();
     }
 
     /**
@@ -2652,6 +2875,10 @@ public final class DeviceRuntime {
         ServerPlayer editor = online(host.recentEditor());
         if (editor != null && raw != null && RawTopics.usesSharedForm(raw)) {
             editor.sendSystemMessage(Component.translatable("mineqtt.raw_link.shared", record.name(), raw.channel(), raw.topic()));
+        }
+        // In a level that keeps its Raw Links to itself, the editor hears that the channel is this level's own.
+        if (editor != null && raw != null && RawTopics.usesScope(raw, rawScope(record)) && (before == null || !raw.topic().equals(before.topic()))) {
+            editor.sendSystemMessage(Component.translatable("mineqtt.raw_link.scoped", record.name(), raw.channel(), raw.topic()));
         }
     }
 
@@ -2993,7 +3220,10 @@ public final class DeviceRuntime {
             blockEntity.setChanged();
         }
         UUID id = link.id();
+        UUID origin = id;
         boolean copy = false;
+        // A level that is an instance of another one (a session of a room): what arrives there is a copy of the room's.
+        boolean instance = !placed && v1 == null && InstanceLevels.info(runtime.server(), pos.dimension()).origin().isPresent();
         if (id == null) {
             id = UUID.randomUUID();
         } else {
@@ -3004,6 +3234,11 @@ public final class DeviceRuntime {
             boolean elsewhere = (live != null && live != blockEntity) || (known != null && !known.pos().equals(pos));
             if (elsewhere || (known != null && !known.type().equals(type.id()))) {
                 copy = elsewhere;
+                id = UUID.randomUUID();
+            } else if (known == null && instance) {
+                // Its original is not registered (an imported room, a lost registry): still a copy, or the original
+                // would be the copy once it attaches.
+                copy = true;
                 id = UUID.randomUUID();
             }
         }
@@ -3034,9 +3269,17 @@ public final class DeviceRuntime {
             // device is named after its topic, as the v1 topic states' devices are.
             String nbtName = ValueCodecs.sanitizeText(link.name()).strip();
             String v1Name = v1 == null || type.remote() ? "" : LegacyNbtV1.topicName(v1.combinedTopic());
-            String name = !nbtName.isEmpty() ? (copy ? nbtName + " (copy)" : nbtName) : v1Name.isEmpty() ? type.defaultName(id) : v1Name;
+            String copyName = instance ? InstanceLevels.copyName(nbtName, pos.dimension()) : nbtName + " (copy)";
+            String name = !nbtName.isEmpty() ? (copy ? copyName : nbtName) : v1Name.isEmpty() ? type.defaultName(id) : v1Name;
             String wanted = copy || v1 != null ? Slugs.fromName(name) : link.slug();
             record = new DeviceRecord(id, type.id(), pos, name, registry.uniqueSlug(wanted.isEmpty() ? type.defaultSlug(id) : wanted, id));
+            if (copy) record.setOrigin(origin);
+            if (copy && instance) {
+                // A session's devices are no part of the home: never discovered, and bound to no Home Assistant entity.
+                link.setExpose(false);
+                if (link.twin() != null) link.setTwin(null);
+                blockEntity.setChanged();
+            }
             registry.add(record);
             runtime.bridgeInfoChanged();
             if (v1 != null) adoptLegacyDiscovery(record, link, v1);
@@ -3053,6 +3296,10 @@ public final class DeviceRuntime {
         }
         attached.put(id, blockEntity);
         link.setAttached(true);
+        // The wires the block carries: a copy or a block new to the registry re-makes them, to copies of its peers that
+        // attached already; the others land when their peers attach (WireMirror).
+        settleMirror(blockEntity, record, link, !registered && !placed && v1 == null);
+        landWaiting(record);
         // A bound device's source owns its state (M3 plan D6): it keeps what it showed until the source's value lands, so a
         // restart never moves what it drives (an output whose power-on behaviour is off would drop a door for a tick).
         if (poweredOn.add(id) && registered && !TwinRules.bound(link.twin())) host.powerOn();
@@ -3078,7 +3325,7 @@ public final class DeviceRuntime {
         boolean moved = reResolveM1(blockEntity, record, host, trusted);
         settleGrandfathered(blockEntity, link, trusted);
         if (link.owner() == null && !link.ownerName().isEmpty()) resolveOwner(id, link.ownerName());
-        moved |= reResolve(blockEntity, record, host);
+        moved |= reResolve(blockEntity, record, host, !registered);
         if (moved && LegacyAdoption.leavesLegacyGroup(record.group() == null ? null : registry.group(record.group()), link.raw())) leave(record);
         // §9.2: a v1 lamp missing from the topic states, or a placed lamp, linked to a legacy group's topic joins it, as
         // does a device whose link now resolves to one.
@@ -3228,7 +3475,12 @@ public final class DeviceRuntime {
         }
         DeviceRecord created = registry.at(pos);
         if (created == null || created == listed) return;
+        // The wires the attempt landed from the block's mirror go with the record; the retry lands them again.
+        List<Wire> wires = registry.wiresOf(created.id());
+        linksChanged(wires);
+        staleMirrors.remove(created.id());
         registry.remove(created.id());
+        forgetWires(created.id(), wires);
         poweredOn.remove(created.id());
         // A device the attempt attached may have announced itself online; a faulted device is offline.
         if (attached.get(created.id()) == blockEntity && !stopping) {
@@ -3331,7 +3583,7 @@ public final class DeviceRuntime {
         TopicAcl.Decision withBypass = trusted
                 ? runtime.acl().checkPublish(AclContext.owner(runtime.server(), link.owner(), link.ownerName()), raw.topic()) : null;
         RawTopics.ReResolution result = RawTopics.reResolveM1(raw, host.isPrivateMode(), withBypass, runtime.acl(), link.owner(),
-                registry.ownerLiterals(link.owner()));
+                registry.ownerLiterals(link.owner()), rawScope(record));
         if (result.pass() == RawTopics.Pass.NONE) return false;
         link.setRaw(result.link());
         blockEntity.setChanged();
@@ -3356,23 +3608,34 @@ public final class DeviceRuntime {
     /**
      * Resolves a Raw Link with a channel (an item or paper literal) again for the device's owner now
      * ({@link RawTopics#recheck}): at every attach, when the device gets its owner, when the owner's literal set gains the
-     * channel and when the ACL changes. The rules are pure, so the link changes only when the owner, their literal set or
-     * the ACL did, and the result never depends on the order devices attach in; a copy is resolved for its new owner, and
+     * channel, when the ACL changes and when its level's scope does ({@link #levelScopeChanged}). The rules are pure, so the
+     * link changes only when the owner, their literal set, the ACL or the scope did, and the result never depends on the order devices attach in; a copy is resolved for its new owner, and
      * a refusal heals once the configuration allows the topic. A move is logged and told, a refusal is logged here and
      * told when the device settles.
      *
      * @return whether the link changed
      */
     private boolean reResolve(BlockEntity blockEntity, DeviceRecord record, DeviceHost host) {
+        return reResolve(blockEntity, record, host, false);
+    }
+
+    // @param arrival whether the device is new to the registry: its link moving into its level's scope is what a copy of
+    //                a level does, in every session of a room, and is told to nobody
+    private boolean reResolve(BlockEntity blockEntity, DeviceRecord record, DeviceHost host, boolean arrival) {
         DeviceLink link = host.deviceLink();
         RawLink raw = link.raw();
         // A device whose v1 owner is still looked up is resolved once the owner is known (ownerChanged).
         if (raw == null || resolvingOwners.contains(record.id())) return false;
-        RawLink resolved = RawTopics.recheck(raw, host.isPrivateMode(), runtime.acl(), link.owner(), registry.ownerLiterals(link.owner()));
+        RawLink resolved = RawTopics.recheck(raw, host.isPrivateMode(), runtime.acl(), link.owner(), registry.ownerLiterals(link.owner()),
+                rawScope(record));
         if (resolved.equals(raw)) return false;
         link.setRaw(resolved);
         blockEntity.setChanged();
-        reportResolved(record, host, raw, resolved, null);
+        if (arrival && RawTopics.usesScope(resolved, rawScope(record))) {
+            MineQTT.LOGGER.debug("Raw Link of device {} is '{}' in its level", record.slug(), resolved.topic());
+        } else {
+            reportResolved(record, host, raw, resolved, null);
+        }
         return true;
     }
 
@@ -3937,6 +4200,9 @@ public final class DeviceRuntime {
         faults.remove(record.pos());
         List<Wire> wires = registry.wiresOf(record.id());
         linksChanged(wires);
+        staleMirrors.remove(record.id());
+        waitingWires.values().forEach(waiting -> waiting.removeIf(wire -> wire.source().equals(record.id())));
+        waitingWires.values().removeIf(Set::isEmpty);
         DeviceGroup group = record.group() == null ? null : registry.group(record.group());
         if (blockBroken) {
             registry.removeBroken(record.id());
@@ -4027,6 +4293,7 @@ public final class DeviceRuntime {
             }
         }
         attached.values().forEach(blockEntity -> publishLevel(requireHost(blockEntity)));
+        InstanceLevels.levels(runtime.server()).forEach(this::publishInstance);
     }
 
     // Availability and state, sent even when unchanged. A faulted device stays offline.
@@ -4429,6 +4696,8 @@ public final class DeviceRuntime {
                 : link.twin().preset().isPresent() ? "an MQTT device" : "a Home Assistant entity");
         RawLinkSpec spec = link.type().rawLink().orElse(null);
         String retained = (spec != null && RawRetain.retains(raw, spec) ? ", retained" : "") + (raw.edges().level() ? "" : ", rising edges only");
+        // A channel in a level that keeps its Raw Links to itself: whether this link stays in it.
+        if (raw.channel() != null && rawScope(record) != null) retained += raw.global() ? ", shared with every level" : ", this level only";
         if (raw.grandfathered() == null) return raw.topic() + retained;
         // A grandfathered channel came from the owner's literal set; without a channel it is a v1 topic as adopted.
         return raw.topic() + (raw.channel() != null ? " (kept for its owner)" : " (v1, grandfathered)") + retained;

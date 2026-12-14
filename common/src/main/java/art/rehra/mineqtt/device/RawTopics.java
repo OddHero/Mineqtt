@@ -19,7 +19,11 @@ import java.util.UUID;
  *     the reason.</li>
  * </ul>
  * Every result is judged without the operator bypass of the allowlist, which applies only to topics typed explicitly;
- * the hard denies apply to every result. The owner's literal set holds topics only trusted server paths added: v1 topics
+ * the hard denies apply to every result. In a level that keeps its Raw Links to itself ({@link InstanceLevels}) every
+ * channel resolves under the level's scope instead, whatever it would resolve to elsewhere, so copies of a level never
+ * talk to each other: {@code mineqtt/shared/instances/<scope>/<literal>}, or
+ * {@code <base>/<bridgeId>/raw/players/<owner>/instances/<scope>/<literal>} in private mode; a link set to pass through
+ * ({@link RawLink#global()}) resolves as everywhere else. The owner's literal set holds topics only trusted server paths added: v1 topics
  * the migrator grandfathered once their v1 owner name resolved, and M1 topics the one-time
  * {@link #reResolveM1 re-resolution} kept. The link keeps the literal as its {@link RawLink#channel() channel}, and the
  * runtime resolves it again whenever the result could change, so the topic never depends on the order devices attach in.
@@ -27,6 +31,8 @@ import java.util.UUID;
 public final class RawTopics {
     /** The namespace every server shares for derived topics; the default {@code acl.rawAllow} covers it. */
     public static final String SHARED_ROOT = "mineqtt/shared";
+    /** The segment under which the topics of scoped levels live, in the shared namespace and in an owner's subtree. */
+    public static final String INSTANCES = "instances";
     /** The version of these rules, recorded in {@link RawLink#resolvedV()}. */
     public static final int VERSION = 1;
 
@@ -43,6 +49,8 @@ public final class RawTopics {
         LITERAL,
         /** The shared form of the literal. */
         SHARED,
+        /** The literal's form in the scope of its level, in the shared namespace. */
+        SCOPED,
         /** Nothing may be used; the topic is the shared form, the refusal says why. */
         REFUSED
     }
@@ -96,14 +104,32 @@ public final class RawTopics {
      * @param ownerLiterals the owner's literal set
      */
     public static Resolution resolve(String literal, boolean privateMode, TopicAcl acl, @Nullable UUID owner, Set<String> ownerLiterals) {
+        return resolve(literal, privateMode, acl, owner, ownerLiterals, null);
+    }
+
+    /**
+     * Resolves a slot topic of a device in a level.
+     *
+     * @param scope the scope of a level that keeps its Raw Links to itself ({@link InstanceLevels#scope}); null for any
+     *              other level and for a link that passes through
+     */
+    public static Resolution resolve(String literal, boolean privateMode, TopicAcl acl, @Nullable UUID owner, Set<String> ownerLiterals,
+                                     @Nullable String scope) {
         // Never the operator bypass: the same item gives the same topic for every owner.
         TopicAcl.Subject subject = new TopicAcl.Subject(owner, false, false);
         if (privateMode) {
             if (owner == null) return new Resolution(literal, Kind.REFUSED, literal, null, "private mode needs a known owner");
-            String topic = acl.privateTopic(owner, literal);
+            String topic = acl.privateTopic(owner, scope == null ? literal : scoped(scope, literal));
             TopicAcl.Decision decision = acl.checkPublish(subject, topic);
             return decision.allowed() ? new Resolution(literal, Kind.PRIVATE, topic, null, null)
                     : new Resolution(literal, Kind.REFUSED, topic, null, decision.message());
+        }
+        if (scope != null) {
+            // Never the literal as written, nor the owner's literal set: both would join every copy of the level.
+            String topic = shared(scoped(scope, literal));
+            TopicAcl.Decision decision = acl.checkPublish(subject, topic);
+            return decision.allowed() ? new Resolution(literal, Kind.SCOPED, topic, null, null)
+                    : new Resolution(literal, Kind.REFUSED, topic, null, "'" + literal + "' may not be used in this level: " + decision.message());
         }
         if (owner != null && ownerLiterals.contains(literal)) {
             TopicAcl.Grandfather grandfather = new TopicAcl.Grandfather(literal, owner);
@@ -129,8 +155,19 @@ public final class RawTopics {
      * @param ownerLiterals the owner's literal set
      */
     public static RawLink recheck(RawLink link, boolean privateMode, TopicAcl acl, @Nullable UUID owner, Set<String> ownerLiterals) {
+        return recheck(link, privateMode, acl, owner, ownerLiterals, null);
+    }
+
+    /**
+     * {@link #recheck(RawLink, boolean, TopicAcl, UUID, Set)} for a device in a level: also when the level's scope
+     * changed, or whether the link passes through it.
+     *
+     * @param scope the scope of the device's level; null when it has none. A link that passes through ignores it
+     */
+    public static RawLink recheck(RawLink link, boolean privateMode, TopicAcl acl, @Nullable UUID owner, Set<String> ownerLiterals,
+                                  @Nullable String scope) {
         if (link.channel() == null) return link;
-        return link.resolvedTo(resolve(link.channel(), privateMode, acl, owner, ownerLiterals));
+        return link.resolvedTo(resolve(link.channel(), privateMode, acl, owner, ownerLiterals, link.global() ? null : scope));
     }
 
     /**
@@ -150,6 +187,29 @@ public final class RawTopics {
         return link.channel() != null && link.active() && link.topic().equals(shared(link.channel()));
     }
 
+    /**
+     * Whether a link's channel resolved into the scope of its level: the topic is this level's own, and no copy of the
+     * level shares it.
+     *
+     * @param scope the scope of the device's level; null when it has none
+     */
+    public static boolean usesScope(RawLink link, @Nullable String scope) {
+        return scope != null && link.channel() != null && link.active() && !link.global();
+    }
+
+    /**
+     * The filters that match everything a level's Raw Links published under its scope, in the shared namespace and in
+     * every owner's subtree: what is retained there is cleared when the level is deleted.
+     */
+    public static java.util.List<String> scopeFilters(String scope, TopicAcl acl) {
+        return java.util.List.of(shared(scoped(scope, "#")), acl.privateFilter(scoped(scope, "#")));
+    }
+
+    /** A literal in a level's scope: {@code door} in {@code escapeworlds/session/12} is {@code instances/escapeworlds/session/12/door}. */
+    public static String scoped(String scope, String literal) {
+        return INSTANCES + "/" + scope + "/" + literal;
+    }
+
     /** The shared form of a literal: {@code minecraft/stone} becomes {@code mineqtt/shared/minecraft/stone}. */
     public static String shared(String literal) {
         return SHARED_ROOT + "/" + literal;
@@ -161,7 +221,8 @@ public final class RawTopics {
      * A private-mode link is only marked. Any other link of a device this registry knew stays verbatim while the ACL
      * accepts it for the owner, the operator bypass included (an integrated server's operator keeps what M1 allowed
      * them), and its topic joins the owner's literal set, so the owner's new links on the same literal follow it. A link
-     * the ACL refuses, and any link of untrusted data (a copy), is resolved like a new one.
+     * the ACL refuses, and any link of untrusted data (a copy), is resolved like a new one, as is every link in a level
+     * with a scope.
      *
      * @param privateMode   whether the device's slots are in private mode
      * @param withBypass    the ACL's decision on the link's topic for the owner, the operator bypass included; null for
@@ -171,12 +232,22 @@ public final class RawTopics {
      */
     public static ReResolution reResolveM1(RawLink link, boolean privateMode, TopicAcl.@Nullable Decision withBypass, TopicAcl acl,
                                            @Nullable UUID owner, Set<String> ownerLiterals) {
+        return reResolveM1(link, privateMode, withBypass, acl, owner, ownerLiterals, null);
+    }
+
+    /**
+     * {@link #reResolveM1(RawLink, boolean, TopicAcl.Decision, TopicAcl, UUID, Set)} for a device in a level.
+     *
+     * @param scope the scope of the device's level; null when it has none
+     */
+    public static ReResolution reResolveM1(RawLink link, boolean privateMode, TopicAcl.@Nullable Decision withBypass, TopicAcl acl,
+                                           @Nullable UUID owner, Set<String> ownerLiterals, @Nullable String scope) {
         if (link.resolved() || link.grandfathered() != null || link.channel() != null) return new ReResolution(Pass.NONE, link, null);
         if (privateMode) return new ReResolution(Pass.MARKED, link.markResolved(privateLiteral(link.topic(), acl, owner)), null);
-        if (withBypass != null && withBypass.allowed()) {
+        if (scope == null && withBypass != null && withBypass.allowed()) {
             return new ReResolution(Pass.KEPT, link.checked(null).markResolved(link.topic()), owner == null ? null : link.topic());
         }
-        RawLink moved = link.resolvedTo(resolve(link.topic(), false, acl, owner, ownerLiterals));
+        RawLink moved = link.resolvedTo(resolve(link.topic(), false, acl, owner, ownerLiterals, scope));
         return new ReResolution(moved.topic().equals(link.topic()) ? Pass.KEPT : Pass.REMAPPED, moved, null);
     }
 

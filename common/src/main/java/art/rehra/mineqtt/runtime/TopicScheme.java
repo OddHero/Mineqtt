@@ -7,6 +7,14 @@ public record TopicScheme(String base, String bridgeId) {
         return base + "/" + bridgeId;
     }
 
+    /**
+     * What the bridge tells about a level another mod created at runtime, retained: {@code instances/<scope>}, the scope
+     * being the level's key as topic levels.
+     */
+    public String instance(String scope) {
+        return root() + "/instances/" + scope;
+    }
+
     /** {@code online}/{@code offline}, retained; the will of the connection. */
     public String bridgeState() {
         return bridge("state");

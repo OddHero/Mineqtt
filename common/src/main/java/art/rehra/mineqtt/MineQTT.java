@@ -5,6 +5,7 @@ import art.rehra.mineqtt.blocks.entities.MineqttBlockEntityTypes;
 import art.rehra.mineqtt.commands.MineQTTCommands;
 import art.rehra.mineqtt.config.ConfigHandler;
 import art.rehra.mineqtt.device.DeviceTypes;
+import art.rehra.mineqtt.integrations.DynamicDimensionsBridge;
 import art.rehra.mineqtt.integrations.IModLoaderUtils;
 import art.rehra.mineqtt.integrations.PermissionManager;
 import art.rehra.mineqtt.items.ConfiguratorRoom;
@@ -72,6 +73,8 @@ public class MineQTT {
 
         // First, so the runtime exists for the listeners below and delivers each tick's messages before they run.
         ServerHooks.register();
+        // Levels other mods create at runtime: instances of a level and levels that keep to themselves.
+        DynamicDimensionsBridge.register();
 
         TickEvent.SERVER_PRE.register(CyberdeckSessionManager::tick);
         // The Configurator's Room mode outlines rooms for the players who hold it (M4 plan D11).

@@ -3,15 +3,22 @@ package art.rehra.mineqtt.device;
 import art.rehra.mineqtt.mqtt.core.TopicAcl;
 import com.google.gson.JsonObject;
 import com.mojang.serialization.JsonOps;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.Level;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
 /**
  * Where item and paper topics go (M2 plan D1), run by Gradle's verifyRawTopics task: the shared namespace, the
  * allowlist and the owner's literal set, private mode, the hard denies, refusals, the independence from the operator
- * bypass, the one-time re-resolution of M1 links, and resolving a channel again. Strings only, no game bootstrap needed.
+ * bypass, the one-time re-resolution of M1 links, resolving a channel again, and the scope of a level that keeps its Raw
+ * Links to itself with the passthrough out of it. Strings and keys only, no game bootstrap needed.
  */
 public final class RawTopicsCheck {
     private static final UUID STEVE = UUID.fromString("00000000-0000-0000-0000-00000000000a");
@@ -21,6 +28,9 @@ public final class RawTopicsCheck {
     // A dedicated server with the default config, and an integrated one, whose operators bypass the allowlist.
     private static final TopicAcl DEDICATED = acl(DEFAULT_ALLOW, false);
     private static final TopicAcl INTEGRATED = acl(DEFAULT_ALLOW, true);
+    private static final String STUDIO = "escapeworlds/studio/demo";
+    private static final String SESSION = "escapeworlds/session/12";
+    private static final String SHARED_IN_SESSION = "mineqtt/shared/instances/escapeworlds/session/12/";
 
     public static void main(String[] args) {
         derivedTopics();
@@ -30,6 +40,10 @@ public final class RawTopicsCheck {
         sameForEveryServer();
         reResolution();
         resolvingAgain();
+        levelScopes();
+        passthrough();
+        scopedReResolution();
+        instanceLevels();
         System.out.println("Raw topic checks passed.");
     }
 
@@ -248,6 +262,172 @@ public final class RawTopicsCheck {
         check(healed.active() && healed.topic().equals("mineqtt/shared/minecraft/stone") && healed.on().equals("OPEN"),
                 "Resolved again under the fixed configuration it is usable: " + healed);
         check(healed.resolvedTo(resolve(healed.channel(), DEDICATED, STEVE, Set.of())).equals(healed), "Resolving again is stable");
+    }
+
+    /** In a level that keeps its Raw Links to itself, every channel resolves under the level's scope. */
+    private static void levelScopes() {
+        RawTopics.Resolution door = RawTopics.resolve("door", false, DEDICATED, STEVE, Set.of(), SESSION);
+        check(door.kind() == RawTopics.Kind.SCOPED && door.topic().equals(SHARED_IN_SESSION + "door") && door.grandfather() == null
+                && door.refusal() == null && door.literal().equals("door"), "A paper in a session is the session's own topic: " + door);
+        check(RawTopics.resolve("door", false, DEDICATED, STEVE, Set.of(), "escapeworlds/session/13").topic()
+                        .equals("mineqtt/shared/instances/escapeworlds/session/13/door")
+                && RawTopics.resolve("door", false, DEDICATED, STEVE, Set.of(), STUDIO).topic().equals("mineqtt/shared/instances/escapeworlds/studio/demo/door"),
+                "Another session and the studio have their own");
+        check(RawTopics.resolve("minecraft/stone", false, DEDICATED, STEVE, Set.of(), SESSION).topic().equals(SHARED_IN_SESSION + "minecraft/stone"),
+                "An item's id keeps its levels under the scope");
+        check(RawTopics.resolve("door", false, DEDICATED, null, Set.of(), SESSION).topic().equals(SHARED_IN_SESSION + "door"),
+                "A device without an owner resolves the same way");
+        check(RawTopics.scoped(SESSION, "door").equals("instances/escapeworlds/session/12/door"), "The scoped form");
+
+        // What stays verbatim elsewhere would join every copy of the level, so it is scoped too.
+        TopicAcl home = acl(List.of("mineqtt/shared/#", "home/#"), false);
+        RawTopics.Resolution allowlisted = RawTopics.resolve("home/garage", false, home, STEVE, Set.of(), SESSION);
+        check(allowlisted.kind() == RawTopics.Kind.SCOPED && allowlisted.topic().equals(SHARED_IN_SESSION + "home/garage"),
+                "An allowlisted literal is scoped: " + allowlisted);
+        RawTopics.Resolution owners = RawTopics.resolve("minecraft/stone", false, DEDICATED, STEVE, Set.of("minecraft/stone"), SESSION);
+        check(owners.kind() == RawTopics.Kind.SCOPED && owners.topic().equals(SHARED_IN_SESSION + "minecraft/stone") && owners.grandfather() == null,
+                "A literal of the owner's set is scoped, without a grandfather flag: " + owners);
+        check(RawTopics.resolve("mineqtt/shared/x", false, DEDICATED, STEVE, Set.of(), SESSION).topic().equals(SHARED_IN_SESSION + "mineqtt/shared/x"),
+                "So is a paper already in the shared namespace");
+        check(RawTopics.resolve("homeassistant/x", false, DEDICATED, STEVE, Set.of(), SESSION).topic().equals(SHARED_IN_SESSION + "homeassistant/x"),
+                "A hard-denied literal is harmless under the scope");
+
+        RawTopics.Resolution own = RawTopics.resolve("door", true, DEDICATED, STEVE, Set.of(), SESSION);
+        check(own.kind() == RawTopics.Kind.PRIVATE
+                        && own.topic().equals("mineqtt/" + BRIDGE + "/raw/players/" + STEVE + "/instances/escapeworlds/session/12/door"),
+                "A private channel is scoped inside the owner's subtree: " + own);
+        check(RawTopics.resolve("door", true, DEDICATED, null, Set.of(), SESSION).kind() == RawTopics.Kind.REFUSED, "Private mode still needs an owner");
+
+        TopicAcl noShared = acl(List.of("mineqtt/" + BRIDGE + "/raw/#"), false);
+        RawTopics.Resolution refused = RawTopics.resolve("door", false, noShared, STEVE, Set.of("door"), SESSION);
+        check(refused.kind() == RawTopics.Kind.REFUSED && refused.topic().equals(SHARED_IN_SESSION + "door")
+                        && refused.refusal().startsWith("'door' may not be used in this level: ")
+                        && refused.refusal().contains(TopicAcl.Decision.NOT_ALLOWLISTED.message()),
+                "Without mineqtt/shared/# the scoped link is refused, never moved onto a topic the copies share: " + refused);
+        check(RawTopics.resolve("door", true, noShared, STEVE, Set.of(), SESSION).kind() == RawTopics.Kind.PRIVATE,
+                "The owner's subtree still works without the shared namespace");
+        RawTopics.Resolution wildcard = RawTopics.resolve("home/+/door", false, DEDICATED, STEVE, Set.of(), SESSION);
+        check(wildcard.kind() == RawTopics.Kind.REFUSED && wildcard.refusal().contains(TopicAcl.Decision.WILDCARD.message()),
+                "A wildcard paper is refused in a scope too: " + wildcard);
+        for (String literal : List.of("door", "minecraft/stone", "home/garage", "a/+/b")) {
+            check(RawTopics.resolve(literal, false, DEDICATED, STEVE, Set.of(literal), SESSION)
+                            .equals(RawTopics.resolve(literal, false, INTEGRATED, STEVE, Set.of(literal), SESSION)),
+                    "Operator bypass on or off gives the same scoped topic for " + literal);
+        }
+
+        // A copy carries its studio's topic and channel: resolved again where it lands, it is the session's.
+        RawLink studio = RawTopics.resolve("door", false, DEDICATED, STEVE, Set.of(), STUDIO).link(RawLinkSpec.Direction.OUT, false);
+        RawLink session = RawTopics.recheck(studio, false, DEDICATED, STEVE, Set.of(), SESSION);
+        check(session.topic().equals(SHARED_IN_SESSION + "door") && session.channel().equals("door") && session.active() && !session.global(),
+                "A studio's link copied into a session moves into the session's scope: " + session);
+        check(RawTopics.recheck(session, false, DEDICATED, STEVE, Set.of(), SESSION).equals(session), "Resolving again is stable");
+        check(RawTopics.usesScope(session, SESSION) && !RawTopics.usesScope(session, null) && !RawTopics.usesSharedForm(session),
+                "A scoped link says so, and is not the shared form");
+        RawLink unscoped = RawTopics.recheck(session, false, DEDICATED, STEVE, Set.of(), null);
+        check(unscoped.topic().equals("mineqtt/shared/door") && RawTopics.usesSharedForm(unscoped),
+                "A level that no longer keeps to itself gives the link its topic of everywhere else: " + unscoped);
+        check(RawTopics.recheck(unscoped, false, DEDICATED, STEVE, Set.of()).equals(unscoped), "Which is what a level without a scope resolves");
+        RawLink typed = RawLink.typed("home/garage", RawLinkSpec.Direction.OUT, null);
+        check(RawTopics.recheck(typed, false, DEDICATED, STEVE, Set.of(), SESSION).equals(typed) && !RawTopics.usesScope(typed, SESSION),
+                "A topic used as typed has no channel and is never scoped");
+    }
+
+    /** A link set to pass through resolves as in any other level, and keeps the flag whatever else changes. */
+    private static void passthrough() {
+        RawLink scoped = RawTopics.resolve("door", false, DEDICATED, STEVE, Set.of(), SESSION).link(RawLinkSpec.Direction.OUT, false);
+        check(!scoped.global(), "A new link is scoped like its level");
+        RawLink global = RawTopics.recheck(scoped.withGlobal(true), false, DEDICATED, STEVE, Set.of(), SESSION);
+        check(global.global() && global.topic().equals("mineqtt/shared/door") && global.channel().equals("door") && global.active()
+                && !RawTopics.usesScope(global, SESSION), "Passing through, the channel resolves as everywhere else: " + global);
+        TopicAcl home = acl(List.of("mineqtt/shared/#", "home/#"), false);
+        RawLink lamp = RawTopics.recheck(RawTopics.resolve("home/lamp", false, home, STEVE, Set.of(), SESSION).link(RawLinkSpec.Direction.OUT, false)
+                .withGlobal(true), false, home, STEVE, Set.of(), SESSION);
+        check(lamp.topic().equals("home/lamp"), "So a room can switch a real lamp the admin allowlisted: " + lamp);
+        RawLink own = RawTopics.recheck(scoped.withGlobal(true), true, DEDICATED, STEVE, Set.of(), SESSION);
+        check(own.topic().equals("mineqtt/" + BRIDGE + "/raw/players/" + STEVE + "/door"), "A private channel passes through inside the owner's subtree: " + own);
+        RawLink back = RawTopics.recheck(global.withGlobal(false), false, DEDICATED, STEVE, Set.of(), SESSION);
+        check(back.equals(scoped), "Switched back, it is the level's own again: " + back);
+        RawLink copied = RawTopics.recheck(global, false, DEDICATED, STEVE, Set.of(), "escapeworlds/session/13");
+        check(copied.equals(global), "Every copy of the level shares a passthrough topic, which is the point");
+
+        for (RawLink changed : List.of(global.withRetain(true), global.withQos(1), global.withCustomPayloads(new ValueCodecs.CustomPayloads("OPEN", null)),
+                global.withoutGrandfather(), global.checked("refused"), global.markResolved(), global.withGrandfatherOwner(ALEX),
+                global.resolvedTo(RawTopics.resolve("gate", false, DEDICATED, STEVE, Set.of())))) {
+            check(changed.global(), "Every change of the link keeps the passthrough: " + changed);
+        }
+        check(!RawLink.typed("home/garage", RawLinkSpec.Direction.OUT, global).global(), "A typed topic has none");
+
+        JsonObject plain = RawLink.CODEC.encodeStart(JsonOps.INSTANCE, scoped).getOrThrow().getAsJsonObject();
+        check(!plain.has("global") && RawLink.CODEC.parse(JsonOps.INSTANCE, plain).getOrThrow().equals(scoped),
+                "A scoped link saves no flag, and links saved before read as scoped: " + plain);
+        JsonObject saved = RawLink.CODEC.encodeStart(JsonOps.INSTANCE, global).getOrThrow().getAsJsonObject();
+        check(saved.get("global").getAsBoolean() && RawLink.CODEC.parse(JsonOps.INSTANCE, saved).getOrThrow().equals(global),
+                "The passthrough is saved with the block, so copies carry it: " + saved);
+    }
+
+    /** An M1 link in a scoped level is resolved like a new one, whatever the operator bypass would keep. */
+    private static void scopedReResolution() {
+        RawLink m1 = m1Link("home/garage");
+        TopicAcl.Decision bypass = INTEGRATED.checkPublish(new TopicAcl.Subject(STEVE, true, false), m1.topic());
+        check(bypass.allowed(), "The operator bypass would keep the M1 topic");
+        RawTopics.ReResolution kept = RawTopics.reResolveM1(m1, false, bypass, INTEGRATED, STEVE, Set.of());
+        check(kept.pass() == RawTopics.Pass.KEPT && "home/garage".equals(kept.remember()), "Outside a scope it stays and joins the owner's literal set");
+        RawTopics.ReResolution scoped = RawTopics.reResolveM1(m1, false, bypass, INTEGRATED, STEVE, Set.of(), SESSION);
+        check(scoped.pass() == RawTopics.Pass.REMAPPED && scoped.remember() == null && scoped.link().topic().equals(SHARED_IN_SESSION + "home/garage")
+                        && scoped.link().channel().equals("home/garage") && scoped.link().resolved() && scoped.link().on().equals("OPEN"),
+                "In a scope it moves into it and fills no literal set: " + scoped);
+        check(RawTopics.reResolveM1(scoped.link(), false, bypass, INTEGRATED, STEVE, Set.of(), SESSION).pass() == RawTopics.Pass.NONE, "Once");
+    }
+
+    /** Which levels are scoped: none, until a mod that creates levels says so. */
+    private static void instanceLevels() {
+        ResourceKey<Level> session = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("escapeworlds", "session/12"));
+        ResourceKey<Level> studio = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("escapeworlds", "studio/demo"));
+        check(InstanceLevels.scope(session).equals(SESSION) && InstanceLevels.scope(studio).equals(STUDIO), "A level's scope is its key as topic levels");
+        check(InstanceLevels.info(null, session).equals(InstanceLevels.Info.NONE) && InstanceLevels.rawScope(null, session) == null
+                && !InstanceLevels.wasDeleted(null, session), "Without a source no level is an instance, isolated or deleted");
+        InstanceLevels.setSource(new InstanceLevels.Source() {
+            @Override
+            public InstanceLevels.Info info(MinecraftServer server, ResourceKey<Level> level) {
+                if (level.equals(session)) return new InstanceLevels.Info(Optional.of(studio), true);
+                return level.equals(studio) ? new InstanceLevels.Info(Optional.empty(), true) : InstanceLevels.Info.NONE;
+            }
+        });
+        try {
+            check(SESSION.equals(InstanceLevels.rawScope(null, session)) && STUDIO.equals(InstanceLevels.rawScope(null, studio)),
+                    "An isolated level's Raw Links resolve into its scope");
+            check(InstanceLevels.info(null, session).origin().equals(Optional.of(studio)), "A session names its studio");
+            ResourceKey<Level> other = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("minecraft", "the_nether"));
+            check(InstanceLevels.rawScope(null, other) == null && !InstanceLevels.wasDeleted(null, session), "Any other level has none");
+        } finally {
+            InstanceLevels.setSource(null);
+        }
+        check(InstanceLevels.rawScope(null, session) == null, "And none again without the source");
+
+        // What an instance's devices are called, and what the bridge tells about the level.
+        ResourceKey<Level> testRun = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("escapeworlds", "test_run/3"));
+        check(InstanceLevels.label(session).equals("session 12") && InstanceLevels.label(testRun).equals("test run 3"), "A level's label is its path in words");
+        check(InstanceLevels.copyName("Door", session).equals("Door [session 12]"), "A copy in an instance is named after it");
+        check(InstanceLevels.copyName("Door [session 12]", session).equals("Door [session 12]"), "Once");
+        check(Slugs.fromName(InstanceLevels.copyName("Door", session)).equals("door_session_12"),
+                "And its slug follows: " + Slugs.fromName(InstanceLevels.copyName("Door", session)));
+        JsonObject told = InstanceLevels.describe(session, new InstanceLevels.Info(Optional.of(studio), true));
+        check(told.toString().equals("{\"level\":\"escapeworlds:session/12\",\"label\":\"session 12\",\"origin\":\"escapeworlds:studio/demo\","
+                + "\"isolated\":true,\"raw\":\"mineqtt/shared/instances/escapeworlds/session/12\"}"), "A session's message: " + told);
+        JsonObject plain = InstanceLevels.describe(studio, new InstanceLevels.Info(Optional.empty(), false));
+        check(!plain.has("origin") && !plain.has("raw") && !plain.get("isolated").getAsBoolean(), "A level that is no instance and not isolated: " + plain);
+        check(new art.rehra.mineqtt.runtime.TopicScheme("mineqtt", BRIDGE).instance(SESSION).equals("mineqtt/" + BRIDGE + "/instances/escapeworlds/session/12"),
+                "The message's topic is in the bridge's own namespace");
+        check(RawTopics.scopeFilters(SESSION, DEDICATED).equals(List.of("mineqtt/shared/instances/escapeworlds/session/12/#",
+                        "mineqtt/" + BRIDGE + "/raw/players/+/instances/escapeworlds/session/12/#")),
+                "A deleted level's retained Raw Link topics are found by its scope: " + RawTopics.scopeFilters(SESSION, DEDICATED));
+        String scopedTopic = RawTopics.resolve("door", false, DEDICATED, STEVE, Set.of(), SESSION).topic();
+        String privateTopic = RawTopics.resolve("door", true, DEDICATED, STEVE, Set.of(), SESSION).topic();
+        check(art.rehra.mineqtt.mqtt.core.TopicFilters.matches(RawTopics.scopeFilters(SESSION, DEDICATED).get(0), scopedTopic)
+                        && art.rehra.mineqtt.mqtt.core.TopicFilters.matches(RawTopics.scopeFilters(SESSION, DEDICATED).get(1), privateTopic)
+                        && !art.rehra.mineqtt.mqtt.core.TopicFilters.matches(RawTopics.scopeFilters(SESSION, DEDICATED).get(0),
+                        RawTopics.resolve("door", false, DEDICATED, STEVE, Set.of(), "escapeworlds/session/123").topic()),
+                "The filters match the level's topics and no other session's");
     }
 
     private static RawTopics.ReResolution reResolve(RawLink link, TopicAcl acl, UUID owner, boolean privateMode, Set<String> literals) {

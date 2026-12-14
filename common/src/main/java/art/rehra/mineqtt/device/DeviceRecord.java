@@ -22,12 +22,13 @@ import java.util.UUID;
  * of its twin binding. Position, slug and group change only through {@link DeviceRegistry}, which keeps its indexes in
  * step. Server thread only.
  * <p>
- * <b>The codec is at its limit.</b> A DFU {@code RecordCodecBuilder} takes at most 16 fields in one {@code group()}, and
- * {@link #CODEC} has 16 (M3 plan D14). A field is one {@link MapCodec}, not necessarily one key: the Home Assistant
+ * <b>The codec is near its limit.</b> A DFU {@code RecordCodecBuilder} takes at most 16 fields in one {@code group()}, and
+ * {@link #CODEC} has 15 (M3 plan D14). A field is one {@link MapCodec}, not necessarily one key: the Home Assistant
  * discovery state is one field of three flat keys ({@code discoveryHash}, {@code discoveryCleanup}, M3-7b, and
- * {@code discoveryArea}, M4 plan D11), so the compound stays flat and a record without a newer key saves as before. A
- * later key joins such a group (or a new one built from neighbouring fields); every later twin field nests inside the
- * {@code twin} compound ({@link BindingCodecs}).
+ * {@code discoveryArea}, M4 plan D11), and so are the three v1 keys ({@code legacyUniqueId}, {@code legacyTopic},
+ * {@code v1Topic}), so the compound stays flat and a record without a newer key saves as before. A later key joins such a
+ * group (or a new one built from neighbouring fields); every later twin field nests inside the {@code twin} compound
+ * ({@link BindingCodecs}).
  */
 public final class DeviceRecord {
     // The discovery state: three flat keys of the record's own compound, one field of CODEC's group().
@@ -42,6 +43,16 @@ public final class DeviceRecord {
             Codec.STRING.optionalFieldOf("discoveryArea").forGetter(DiscoveryState::area)
     ).apply(instance, DiscoveryState::new));
 
+    // What a device keeps from v1: three flat keys of the record's own compound, one field of CODEC's group().
+    private record LegacyState(Optional<String> uniqueId, Optional<String> topic, Optional<String> v1Topic) {
+    }
+
+    private static final MapCodec<LegacyState> LEGACY = RecordCodecBuilder.mapCodec(instance -> instance.group(
+            Codec.STRING.optionalFieldOf("legacyUniqueId").forGetter(LegacyState::uniqueId),
+            Codec.STRING.optionalFieldOf("legacyTopic").forGetter(LegacyState::topic),
+            Codec.STRING.optionalFieldOf("v1Topic").forGetter(LegacyState::v1Topic)
+    ).apply(instance, LegacyState::new));
+
     public static final Codec<DeviceRecord> CODEC = RecordCodecBuilder.create(instance -> instance.group(
             UUIDUtil.CODEC.fieldOf("id").forGetter(DeviceRecord::id),
             Identifier.CODEC.fieldOf("type").forGetter(DeviceRecord::type),
@@ -55,13 +66,11 @@ public final class DeviceRecord {
             JsonCodecs.OBJECT.optionalFieldOf("pending").forGetter(r -> Optional.ofNullable(r.pending)),
             JsonCodecs.OBJECT.optionalFieldOf("lastState").forGetter(r -> Optional.ofNullable(r.lastState)),
             DISCOVERY.forGetter(r -> new DiscoveryState(Optional.ofNullable(r.discoveryHash), r.discoveryCleanup, Optional.ofNullable(r.discoveryArea))),
-            Codec.STRING.optionalFieldOf("legacyUniqueId").forGetter(r -> Optional.ofNullable(r.legacyUniqueId)),
-            Codec.STRING.optionalFieldOf("legacyTopic").forGetter(r -> Optional.ofNullable(r.legacyTopic)),
-            Codec.STRING.optionalFieldOf("v1Topic").forGetter(r -> Optional.ofNullable(r.v1Topic)),
-            // The 16th field, the last one DFU allows: see the class note.
-            BindingCodecs.CODEC.lenientOptionalFieldOf("twin").forGetter(r -> Optional.ofNullable(r.twin))
-    ).apply(instance, (id, type, pos, name, slug, owner, access, expose, group, pending, lastState, discovery, legacyUniqueId, legacyTopic, v1Topic,
-                       twin) -> {
+            LEGACY.forGetter(r -> new LegacyState(Optional.ofNullable(r.legacyUniqueId), Optional.ofNullable(r.legacyTopic), Optional.ofNullable(r.v1Topic))),
+            BindingCodecs.CODEC.lenientOptionalFieldOf("twin").forGetter(r -> Optional.ofNullable(r.twin)),
+            // Absent for a device that is no copy: it saves exactly as before.
+            UUIDUtil.CODEC.optionalFieldOf("origin").forGetter(r -> Optional.ofNullable(r.origin))
+    ).apply(instance, (id, type, pos, name, slug, owner, access, expose, group, pending, lastState, discovery, legacy, twin, origin) -> {
         DeviceRecord record = new DeviceRecord(id, type, pos, name, slug);
         record.owner = owner.orElse(null);
         record.access = access;
@@ -72,10 +81,11 @@ public final class DeviceRecord {
         record.discoveryHash = discovery.hash().orElse(null);
         record.discoveryCleanup = discovery.cleanup();
         record.discoveryArea = discovery.area().orElse(null);
-        record.legacyUniqueId = legacyUniqueId.orElse(null);
-        record.legacyTopic = legacyTopic.orElse(null);
-        record.v1Topic = v1Topic.orElse(null);
+        record.legacyUniqueId = legacy.uniqueId().orElse(null);
+        record.legacyTopic = legacy.topic().orElse(null);
+        record.v1Topic = legacy.v1Topic().orElse(null);
         record.twin = twin.orElse(null);
+        record.origin = origin.orElse(null);
         return record;
     }));
 
@@ -97,6 +107,7 @@ public final class DeviceRecord {
     private @Nullable String legacyTopic;
     private @Nullable String v1Topic;
     private @Nullable Binding twin;
+    private @Nullable UUID origin;
 
     public DeviceRecord(UUID id, Identifier type, GlobalPos pos, String name, String slug) {
         this.id = id;
@@ -117,6 +128,18 @@ public final class DeviceRecord {
 
     public static String objectId(UUID id) {
         return "mineqtt_" + id.toString().replace("-", "");
+    }
+
+    /**
+     * The id of the device this one was copied from when it attached ({@link WireMirror}): a session level copied from a
+     * room, {@code /clone}; null for a device that is no copy. Set once, when the copy is registered.
+     */
+    public @Nullable UUID origin() {
+        return origin;
+    }
+
+    void setOrigin(@Nullable UUID origin) {
+        this.origin = origin;
     }
 
     public Identifier type() {

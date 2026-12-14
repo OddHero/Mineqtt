@@ -33,7 +33,7 @@ final class WireCodecs {
             PORT_KEY.fieldOf("port").forGetter(Endpoint.GroupPortRef::port)
     ).apply(instance, Endpoint.GroupPortRef::new));
     static final Codec<Endpoint> ENDPOINT = Codec.STRING.partialDispatch("type", WireCodecs::type, WireCodecs::endpointCodec);
-    private static final Codec<Mapping> MAPPING = Codec.STRING.comapFlatMap(WireCodecs::mapping, mapping -> mapping.name().toLowerCase(Locale.ROOT));
+    static final Codec<Mapping> MAPPING = Codec.STRING.comapFlatMap(WireCodecs::mapping, mapping -> mapping.name().toLowerCase(Locale.ROOT));
     private static final Codec<Scope> SCOPE = Codec.STRING.flatXmap(WireCodecs::scope, WireCodecs::scopeName);
     static final Codec<Wire> WIRE = RecordCodecBuilder.create(instance -> instance.group(
             UUIDUtil.CODEC.fieldOf("id").forGetter(Wire::id),

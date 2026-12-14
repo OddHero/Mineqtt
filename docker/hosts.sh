@@ -44,7 +44,8 @@ mq_hosts_file() {
     if [ -r "$MINEQTT_HOSTS_FILE" ]; then echo "$MINEQTT_HOSTS_FILE"; return 0; fi
     echo "docker/hosts.sh: MINEQTT_HOSTS_FILE $MINEQTT_HOSTS_FILE is not readable, ignoring it" >&2
   fi
-  _mqg=$(git -C "$MQ_REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  # From inside the repository: Git for Windows takes no POSIX path for -C while MSYS_NO_PATHCONV is set, as the tools set it.
+  _mqg=$(cd "$MQ_REPO" 2>/dev/null && git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
   if [ -n "$_mqg" ] && [ -r "$_mqg/mineqtt-docker-hosts" ]; then echo "$_mqg/mineqtt-docker-hosts"; return 0; fi
   if [ -r "$MQ_REPO/docker/hosts.local" ]; then echo "$MQ_REPO/docker/hosts.local"; fi
   return 0

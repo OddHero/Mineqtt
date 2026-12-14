@@ -39,10 +39,13 @@ import java.util.UUID;
  *                       not re-resolved yet
  * @param edges          which edges an output publishes: {@link Edges#BOTH}, or only the rising one for a converted v1
  *                       Static Publisher (M2 plan D11); every change of the link keeps it
+ * @param global         whether the channel resolves as everywhere else in a level that keeps its Raw Links to itself
+ *                       ({@link InstanceLevels}): every copy of the level then shares the topic, e.g. to switch one real
+ *                       lamp. Without a meaning in any other level and for a topic used as it is
  */
 public record RawLink(String topic, RawLinkSpec.Direction direction, @Nullable String on, @Nullable String off, int qos,
                       @Nullable Boolean retain, @Nullable TopicAcl.Grandfather grandfathered, boolean stateEcho,
-                      @Nullable String disabledReason, int resolvedV, @Nullable String channel, Edges edges) {
+                      @Nullable String disabledReason, int resolvedV, @Nullable String channel, Edges edges, boolean global) {
     /** Appended to the topic of a state echo, as v1 lamps published their state. */
     public static final String ECHO_SUFFIX = "/state";
     private static final Codec<RawLinkSpec.Direction> DIRECTION = Codec.STRING.comapFlatMap(RawLink::direction,
@@ -64,10 +67,18 @@ public record RawLink(String topic, RawLinkSpec.Direction direction, @Nullable S
             Codec.STRING.optionalFieldOf("disabled").forGetter(link -> Optional.ofNullable(link.disabledReason)),
             Codec.intRange(0, Integer.MAX_VALUE).optionalFieldOf("resolvedV", 0).forGetter(RawLink::resolvedV),
             Codec.STRING.optionalFieldOf("channel").forGetter(link -> Optional.ofNullable(link.channel)),
-            EDGES.optionalFieldOf("edges", Edges.BOTH).forGetter(RawLink::edges)
-    ).apply(instance, (topic, dir, on, off, qos, retain, grandfathered, stateEcho, disabled, resolvedV, channel, edges) -> new RawLink(topic, dir,
+            EDGES.optionalFieldOf("edges", Edges.BOTH).forGetter(RawLink::edges),
+            Codec.BOOL.optionalFieldOf("global", false).forGetter(RawLink::global)
+    ).apply(instance, (topic, dir, on, off, qos, retain, grandfathered, stateEcho, disabled, resolvedV, channel, edges, global) -> new RawLink(topic, dir,
             on.orElse(null), off.orElse(null), qos, retain.orElse(null), grandfathered.orElse(null), stateEcho, disabled.orElse(null), resolvedV,
-            channel.orElse(null), edges)));
+            channel.orElse(null), edges, global)));
+
+    /** A link that is scoped like its level: every link but one a player set to pass through. */
+    public RawLink(String topic, RawLinkSpec.Direction direction, @Nullable String on, @Nullable String off, int qos,
+                   @Nullable Boolean retain, @Nullable TopicAcl.Grandfather grandfathered, boolean stateEcho,
+                   @Nullable String disabledReason, int resolvedV, @Nullable String channel, Edges edges) {
+        this(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, resolvedV, channel, edges, false);
+    }
 
     public RawLink {
         if (qos < 0 || qos > 1) throw new IllegalArgumentException("Raw Link QoS must be 0 or 1: " + qos);
@@ -136,7 +147,7 @@ public record RawLink(String topic, RawLinkSpec.Direction direction, @Nullable S
     /** The link with other custom payloads; the topic, and with it a grandfather flag, stays. */
     public RawLink withCustomPayloads(ValueCodecs.CustomPayloads custom) {
         return new RawLink(topic, direction, custom.on(), custom.off(), qos, retain, grandfathered, stateEcho, disabledReason, resolvedV,
-                channel, edges);
+                channel, edges, global);
     }
 
     /**
@@ -154,12 +165,20 @@ public record RawLink(String topic, RawLinkSpec.Direction direction, @Nullable S
 
     /** The link with the player's retain override; the topic stays. */
     public RawLink withRetain(@Nullable Boolean retain) {
-        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, resolvedV, channel, edges);
+        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, resolvedV, channel, edges, global);
+    }
+
+    /**
+     * The link passing through its level's scope or not; the topic stays until the link is resolved again
+     * ({@link RawTopics#recheck}).
+     */
+    public RawLink withGlobal(boolean global) {
+        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, resolvedV, channel, edges, global);
     }
 
     /** The link publishing with another QoS; the topic stays. */
     public RawLink withQos(int qos) {
-        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, resolvedV, channel, edges);
+        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, resolvedV, channel, edges, global);
     }
 
     /**
@@ -168,19 +187,19 @@ public record RawLink(String topic, RawLinkSpec.Direction direction, @Nullable S
      */
     public RawLink withoutGrandfather() {
         String derived = grandfathered != null && channel == null ? topic : channel;
-        return new RawLink(topic, direction, on, off, qos, retain, null, stateEcho, disabledReason, resolvedV, derived, edges);
+        return new RawLink(topic, direction, on, off, qos, retain, null, stateEcho, disabledReason, resolvedV, derived, edges, global);
     }
 
     /** The grandfather flag that waited for its owner, bound to the owner now that the v1 name is resolved. */
     public RawLink withGrandfatherOwner(UUID owner) {
         if (grandfathered == null || grandfathered.owner() != null) return this;
         return new RawLink(topic, direction, on, off, qos, retain, new TopicAcl.Grandfather(grandfathered.topic(), owner), stateEcho,
-                disabledReason, resolvedV, channel, edges);
+                disabledReason, resolvedV, channel, edges, global);
     }
 
     /** The link as the ACL judged it: disabled with the reason, or usable again. */
     public RawLink checked(@Nullable String refusal) {
-        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, refusal, resolvedV, channel, edges);
+        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, refusal, resolvedV, channel, edges, global);
     }
 
     /** The link marked as resolved by the current {@link RawTopics} rules, everything else unchanged. */
@@ -190,16 +209,16 @@ public record RawLink(String topic, RawLinkSpec.Direction direction, @Nullable S
 
     /** The link on its topic, marked as resolved by the current {@link RawTopics} rules from the channel. */
     public RawLink markResolved(@Nullable String channel) {
-        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, RawTopics.VERSION, channel, edges);
+        return new RawLink(topic, direction, on, off, qos, retain, grandfathered, stateEcho, disabledReason, RawTopics.VERSION, channel, edges, global);
     }
 
     /**
      * The link on the topic a {@link RawTopics} resolution chose: the channel, the grandfather flag and the refusal are
-     * the resolution's, the payloads, QoS, retain and the state echo stay.
+     * the resolution's, the payloads, QoS, retain, the state echo and the passthrough stay.
      */
     public RawLink resolvedTo(RawTopics.Resolution resolution) {
         return new RawLink(resolution.topic(), direction, on, off, qos, retain, resolution.grandfather(), stateEcho, resolution.refusal(),
-                RawTopics.VERSION, resolution.literal(), edges);
+                RawTopics.VERSION, resolution.literal(), edges, global);
     }
 
     private static DataResult<Edges> edges(String name) {

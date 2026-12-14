@@ -81,9 +81,19 @@ public final class LinkRules {
         return Util.NIL_UUID.equals(owner);
     }
 
-    /** The wires a player owns, which count against {@code limits.maxWiresPerPlayer}. */
+    /**
+     * The wires a player owns, which count against {@code limits.maxWiresPerPlayer}. Wires of copies are not counted:
+     * a copy re-makes the wires its block carried ({@link WireMirror}), so every session of a room would otherwise eat
+     * into the limit of the student who wired the room.
+     */
     public static int owned(DeviceRegistry registry, UUID owner) {
-        return (int) registry.wires().stream().filter(wire -> wire.owner().equals(owner)).count();
+        return (int) registry.wires().stream().filter(wire -> wire.owner().equals(owner)).filter(wire -> !ofCopy(registry, wire)).count();
+    }
+
+    private static boolean ofCopy(DeviceRegistry registry, Wire wire) {
+        UUID source = DeviceRegistry.node(wire.from());
+        DeviceRecord record = source == null ? null : registry.record(source);
+        return record != null && record.origin() != null;
     }
 
     /**

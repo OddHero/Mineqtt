@@ -45,7 +45,7 @@ public final class DeviceConfig {
     }
 
     /** A validated change of one key. */
-    public sealed interface Change permits Command, Rename, Expose, Access, RawChannel, RawTopic, RawRetain, RawQos, RawPayload, Twin, TwinResume {
+    public sealed interface Change permits Command, Rename, Expose, Access, RawChannel, RawTopic, RawRetain, RawQos, RawGlobal, RawPayload, Twin, TwinResume {
     }
 
     /**
@@ -192,6 +192,10 @@ public final class DeviceConfig {
     }
 
     public record RawQos(int qos) implements Change {
+    }
+
+    /** Whether the Raw Link's channel passes through the scope of its level ({@link RawLink#global()}). */
+    public record RawGlobal(boolean global) implements Change {
     }
 
     /**
@@ -376,6 +380,7 @@ public final class DeviceConfig {
         if (setting == LinkSetting.RAW_TOPIC) return LinkSetting.RAW_TOPIC.parse(value).map(RawTopic::new);
         if (setting == LinkSetting.RAW_RETAIN) return LinkSetting.RAW_RETAIN.parse(value).map(RawRetain::new);
         if (setting == LinkSetting.RAW_QOS) return LinkSetting.RAW_QOS.parse(value).map(RawQos::new);
+        if (setting == LinkSetting.RAW_GLOBAL) return LinkSetting.RAW_GLOBAL.parse(value).map(RawGlobal::new);
         if (setting == LinkSetting.RAW_ON) return LinkSetting.RAW_ON.parse(value).map(payload -> new RawPayload(true, payload.isEmpty() ? null : payload));
         if (setting == LinkSetting.RAW_OFF) return LinkSetting.RAW_OFF.parse(value).map(payload -> new RawPayload(false, payload.isEmpty() ? null : payload));
         if (setting == LinkSetting.TWIN_ENTITY) return LinkSetting.TWIN_ENTITY.parse(value).map(TwinSource::new);

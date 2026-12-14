@@ -224,6 +224,12 @@ tasks.register('verifyRegistryRoundTrip', JavaExec) {
     classpath = sourceSets.sensorChecks.runtimeClasspath
     mainClass = 'art.rehra.mineqtt.device.RegistryStoreTest'
 }
+// The wires a device's block carries so copies keep them: which are mirrored, NBT form, landing, merging, the record's origin.
+tasks.register('verifyWireMirror', JavaExec) {
+    dependsOn sensorChecksClasses
+    classpath = sourceSets.sensorChecks.runtimeClasspath
+    mainClass = 'art.rehra.mineqtt.device.WireMirrorCheck'
+}
 // Raw grammar, HA light merge, colours, lenient field codecs, Locale.ROOT numbers and device type declarations.
 tasks.register('verifyValueCodecs', JavaExec) {
     dependsOn sensorChecksClasses
@@ -541,6 +547,7 @@ tasks.named('check') {
     dependsOn tasks.named('verifyConfigMigration')
     dependsOn tasks.named('verifyRuntimeWiring')
     dependsOn tasks.named('verifyRegistryRoundTrip')
+    dependsOn tasks.named('verifyWireMirror')
     dependsOn tasks.named('verifyValueCodecs')
     dependsOn tasks.named('verifyLifecycleGuards')
     dependsOn tasks.named('verifyDeviceTypes')
